@@ -29,8 +29,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * ZKFinger SDK for Android, connected to the phone or tablet with a USB-OTG cable.
  *
  * Written against the SDK's published sample API (FingprintFactory / FingerprintSensor /
- * FingerprintCaptureListener). NOT YET TESTED with the SDK files or a real scanner: class or method
- * names can differ between SDK versions; if this file doesn't compile with your SDK, compare it with
+ * FingerprintCaptureListener). Compiles against zkandroidcore.jar / zkandroidfpreader.jar as shipped in
+ * github.com/Mamasodikov/zk_finger_10 (signatures checked with javap). NOT YET TESTED with a real scanner.
+ * Names can differ between SDK versions; if this file doesn't compile with your SDK, compare it with
  * the sample app that comes with the SDK.
  *
  * Only the raw image is used. Template extraction callbacks are ignored: nothing is stored or matched.
@@ -161,7 +162,12 @@ public class ZkFingerprintReader implements FingerprintReader {
             ensureOpen(device);
             final FingerprintSensor s = sensor;
             final String model = model(device);
-            final String serial = serial(device);
+            String sn = null;
+            try {
+                sn = s.getStrSerialNumber();           // the scanner's own serial number
+            } catch (Throwable ignored) {
+            }
+            final String serial = sn != null && !sn.trim().isEmpty() ? sn.trim() : serial(device);
             s.setFingerprintCaptureListener(0, new FingerprintCaptureListener() {
                 @Override
                 public void captureOK(byte[] fpImage) {

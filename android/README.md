@@ -64,8 +64,12 @@ stop the old code working anywhere. After changing the server address, pair agai
 Without pairing, thumbprint fields keep the older **Scanner on this device** option: the image is passed to the page
 and sent like an uploaded image.
 
-**Not yet tested with a real scanner or with the SDK files**: ZKTeco's class names can differ between SDK versions.
-If the build fails on that file, compare it with the sample app included in the SDK. The rest of the live capture
+**Not yet tested with a real scanner.** The driver builds against the ZKTeco SDK files shipped in
+[github.com/Mamasodikov/zk_finger_10](https://github.com/Mamasodikov/zk_finger_10) (`android/libs`: the three `.jar` files,
+and the `arm64-v8a` / `armeabi-v7a` libraries). That repository's BSD licence covers its own code; the ZKTeco files carry
+no licence from ZKTeco, so check with your ZKTeco supplier before distributing the app outside your organisation.
+ZKTeco's class names can differ between SDK versions: if the build fails on that file with another SDK, compare it
+with the sample app included in that SDK. The rest of the live capture
 (pairing, signing requests, the capture flow) has unit tests: `./gradlew testDebugUnitTest`.
 
 iPhones and iPads can't use these USB scanners; signers there can photograph their thumbprint instead.
