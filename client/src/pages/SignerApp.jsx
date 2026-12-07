@@ -98,7 +98,7 @@ function SignIn({ onSignedIn }) {
         )}
       </div>
       {nativeBridge()?.openSettings && (
-        <p className="sa-foot"><button type="button" className="btn small ghost" onClick={() => nativeBridge().openSettings()}>Server settings</button></p>
+        <p className="sa-foot"><button type="button" className="btn small ghost" onClick={() => nativeBridge().openSettings()}>Settings</button></p>
       )}
     </AppShell>
   );

@@ -1,7 +1,7 @@
 import { query, tx } from '../db.js';
 import { config } from '../config.js';
 import { logEvent, getEvents } from './audit.js';
-import { buildFinalPdf } from './pdf.js';
+import { buildFinalPdf, verifySealedPdf } from './pdf.js';
 import { saveFile, sha256 } from './storage.js';
 
 export const signingLink = (token) => (token ? `${config.appUrl}/s/${token}` : null);
@@ -35,6 +35,7 @@ export const publicField = (f) => ({
   fontSize: f.font_size,
   defaultValue: f.default_value,
   locked: f.locked,
+  capturePolicy: f.capture_policy,
   value: f.value_text,
   hasImage: !!f.value_file,
   meta: f.value_meta,
@@ -81,6 +82,9 @@ export async function finalizeIfComplete(documentId) {
     const fields = await loadFields(documentId);
     const events = await getEvents(documentId);
     const pdf = await buildFinalPdf({ document, recipients, fields, events });
+    // Never store a seal that doesn't verify (e.g. a signing library fault).
+    const check = verifySealedPdf(pdf);
+    if (!check.valid) throw new Error(`Sealed PDF failed verification: ${check.reason}`);
     const finalFile = await saveFile('documents', 'pdf', pdf);
     const finalSha = sha256(pdf);
     await tx(async (c) => {

@@ -40,6 +40,7 @@ export default function AdminPage() {
     ['types', 'Document types', can('document_types.manage')],
     ['documents', 'Signing requests', can('documents.view_all')],
     ['activity', 'Activity', can('activity.view_all')],
+    ['connectors', 'Connectors', can('connectors.manage')],
   ].filter(([, , ok]) => ok);
   const [tab, setTab] = useState(tabs[0]?.[0]);
   const [stats, setStats] = useState(null);
@@ -74,6 +75,7 @@ export default function AdminPage() {
       {tab === 'types' && <TypesTab />}
       {tab === 'documents' && <DocumentsTab />}
       {tab === 'activity' && <ActivityTab />}
+      {tab === 'connectors' && <ConnectorsTab />}
     </div>
   );
 }
@@ -835,6 +837,125 @@ function TypesTab() {
           onConfirm={async () => {
             try { await api(`/document-types/${removing.id}`, { method: 'DELETE' }); } catch (e) { setError(e.message); }
             setRemoving(null); refreshDocumentTypes();
+          }} />
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ fingerprint connectors */
+
+/**
+ * SignDesk Connectors: the Windows app next to each ZK9500 scanner, or the SignDesk Signer Android app on a
+ * tablet with the scanner on USB-OTG. Registering one gives a pairing
+ * code (shown once) that is pasted into the connector; revoking it stops it at once.
+ */
+function ConnectorsTab() {
+  const [list, setList] = useState(null);
+  const [error, setError] = useState('');
+  const [adding, setAdding] = useState(null);        // { name } while registering
+  const [pairing, setPairing] = useState(null);      // { connector, pairingCode } just after registering
+  const [revoking, setRevoking] = useState(null);
+  const [copied, setCopied] = useState(false);
+
+  const load = useCallback(async () => {
+    try { setList((await api('/admin/connectors')).connectors); } catch (e) { setError(e.message); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const register = async () => {
+    setError('');
+    try {
+      const d = await api('/admin/connectors', { method: 'POST', body: { name: adding.name } });
+      setAdding(null);
+      setPairing(d);
+      setCopied(false);
+      load();
+    } catch (e) { setError(e.body?.details?.[0]?.message || e.message); }
+  };
+
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(pairing.pairingCode); setCopied(true); } catch { setCopied(false); }
+  };
+
+  const online = (c) => c.lastSeenAt && Date.now() - new Date(c.lastSeenAt) < 10 * 60000;
+
+  return (
+    <div>
+      <div className="toolbar">
+        <p className="muted small grow">
+          A connector is a Windows PC running the SignDesk Connector, or an Android tablet running the SignDesk Signer app, with a ZKTeco ZK9500
+          scanner attached. It sends live fingerprint captures to SignDesk. Register each one here, then paste its pairing code into it. Captured impressions are only placed on the document:
+          SignDesk does not compare fingerprints or identify people with them.
+        </p>
+        <button type="button" className="btn primary" onClick={() => { setError(''); setAdding({ name: '' }); }}>+ Register connector</button>
+      </div>
+      {error && !adding && <div className="alert error">{error}</div>}
+      <div className="table-wrap">
+        <table className="table">
+          <thead><tr><th>Connector</th><th>Status</th><th>Scanner</th><th>Captures</th><th>Registered</th><th /></tr></thead>
+          <tbody>
+            {(list || []).map((c) => (
+              <tr key={c.id} className={c.revokedAt ? 'muted' : ''}>
+                <td><b>{c.name}</b><div className="muted small mono">{c.id}</div></td>
+                <td>
+                  {c.revokedAt ? <span className="badge">Revoked {new Date(c.revokedAt).toLocaleDateString()}</span>
+                    : online(c) ? <span className="badge type-badge">Online</span>
+                    : <span className="badge">{c.lastSeenAt ? `Last seen ${new Date(c.lastSeenAt).toLocaleString()}` : 'Never connected'}</span>}
+                  {c.lastIp && !c.revokedAt && <div className="muted small">from {c.lastIp}</div>}
+                </td>
+                <td className="small">{c.device ? <>{c.device.model}{c.device.serial && <div className="muted">Serial {c.device.serial}</div>}</> : <span className="muted">Not used yet</span>}</td>
+                <td>{c.captures}</td>
+                <td className="muted small">{new Date(c.createdAt).toLocaleDateString()}{c.createdBy ? ` by ${c.createdBy}` : ''}</td>
+                <td className="actions">
+                  {!c.revokedAt && <button type="button" className="btn small ghost danger" onClick={() => setRevoking(c)}>Revoke</button>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {list && list.length === 0 && <div className="empty">No connectors yet. Register one for each PC or tablet with a fingerprint scanner.</div>}
+      </div>
+
+      {adding && (
+        <Modal title="Register a connector" onClose={() => setAdding(null)} footer={(
+          <>
+            <button type="button" className="btn ghost" onClick={() => setAdding(null)}>Cancel</button>
+            <button type="button" className="btn primary" disabled={!adding.name.trim()} onClick={register}>Register</button>
+          </>
+        )}>
+          <label className="field-label">Name (where the scanner is)
+            <input className="input" value={adding.name} maxLength={80} autoFocus placeholder="e.g. HR desk 2, Reception tablet"
+              onChange={(e) => setAdding({ name: e.target.value })} onKeyDown={(e) => { if (e.key === 'Enter' && adding.name.trim()) register(); }} />
+          </label>
+          {error && <div className="alert error">{error}</div>}
+        </Modal>
+      )}
+
+      {pairing && (
+        <Modal title={`Pair "${pairing.connector.name}"`} onClose={() => setPairing(null)} footer={(
+          <button type="button" className="btn primary" onClick={() => setPairing(null)}>Done</button>
+        )}>
+          <p className="small"><b>Windows PC:</b> install and open <b>SignDesk Connector</b> (the fingerprint icon in the taskbar tray), paste this code and click <b>Pair</b>.</p>
+          <p className="small"><b>Android tablet:</b> open this page in the tablet's browser and copy the code there, then in the <b>SignDesk Signer</b> app
+            tap <b>Settings → Fingerprint scanner</b>, paste it and tap <b>Pair</b>.</p>
+          <textarea className="input mono" readOnly rows={4} value={pairing.pairingCode} onFocus={(e) => e.target.select()} />
+          <div className="row gap" style={{ marginTop: '.5rem' }}>
+            <button type="button" className="btn" onClick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
+          </div>
+          <div className="alert warn">
+            This code contains the connector's key and is shown only once. Don't send it by email or chat. If it is lost or leaked, revoke this connector and register a new one.
+          </div>
+        </Modal>
+      )}
+
+      {revoking && (
+        <Confirm title={`Revoke "${revoking.name}"?`} danger confirm="Revoke"
+          body="The connector stops working at once and any capture in progress on it is cancelled. To use that PC or tablet again, register a new connector and pair it."
+          onClose={() => setRevoking(null)}
+          onConfirm={async () => {
+            try { await api(`/admin/connectors/${revoking.id}/revoke`, { method: 'POST' }); } catch (e) { setError(e.message); }
+            setRevoking(null); load();
           }} />
       )}
     </div>

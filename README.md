@@ -69,10 +69,11 @@ Every action is written to an **append-only audit trail**. Each entry includes t
 
 ## Thumbprint scanners
 
-Browsers can't access USB fingerprint scanners directly. Scanner vendors provide a small service that runs on the signer's PC, and the signing page talks to it at `localhost`. Two are built in (`client/src/lib/fingerprint.js`):
+Browsers can't access USB fingerprint scanners directly. A small service runs on the signer's PC, and the signing page talks to it at `localhost`. These are built in (`client/src/lib/fingerprint.js`):
 
 | Driver | Device | Local service | Default endpoint |
 |---|---|---|---|
+| `connector` | ZKTeco ZK9500 | **SignDesk Connector** ([connector/](connector/README.md)) | `http://127.0.0.1:52181` |
 | `secugen` | SecuGen Hamster series | SecuGen WebAPI (SgiBioSrv) | `https://localhost:8443/SGIFPCapture` |
 | `mantra` | Mantra MFS100 / MFS110 | Mantra MFS100 client service | `http://localhost:8004/mfs100/capture` |
 | `upload` | none | — | signer uploads an image of their thumbprint |
@@ -83,7 +84,14 @@ Browsers can't access USB fingerprint scanners directly. Scanner vendors provide
 - Endpoints and the list of offered methods are configurable in `client/.env` (see `client/.env.example`). Rebuild the client after changing them.
 - Other scanners: add a driver object with a `capture()` that returns `{ image (PNG data URL), quality, device }`.
 
-The scanner integrations were tested against simulated service responses that follow the vendors' documented formats, not against physical devices. Check against your device's SDK version.
+**ZK9500 through the SignDesk Connector** is the live-capture path. The connector is SignDesk's own Windows tray app; an admin
+registers each PC under **Admin → Connectors**. Unlike the vendor drivers, the image goes from the connector straight
+to the server, bound to a single-use capture session for that signer, field and document version. The signer gives
+explicit consent each time, previews the capture and can recapture. A field can be set to **Live fingerprint scanner only** in the
+editor, and the server then refuses uploads for it. Design, API and security: [docs/fingerprint-capture.md](docs/fingerprint-capture.md).
+The ZKFinger SDK calls haven't been run against a physical ZK9500 yet. Run the scanner check in the connector README first.
+
+The SecuGen and Mantra integrations were tested against simulated service responses that follow the vendors' documented formats, not against physical devices. Check against your device's SDK version.
 
 The captured thumbprint is stored as an image, stamped into the PDF and shown on the certificate with the device name and quality score. It records *that* a thumbprint was given. It is **not** biometric matching or identity verification.
 
@@ -157,7 +165,9 @@ Employees sign on an Android phone or tablet with the **SignDesk Signer** app (`
   page, and any document whose signer email matches the employee's email. With signing order, a document shows
   "Waiting for … to sign first" until it's their turn. Signed documents are listed under **Signed**.
 - **Thumbprints in the app:** a ZKTeco USB scanner on the tablet (once ZKTeco's SDK is added to the build), or a
-  photo of the thumb taken with the camera. In a phone's browser, thumbprints default to photo/upload.
+  photo of the thumb taken with the camera. In a phone's browser, thumbprints default to photo/upload. A tablet paired
+  in **Settings → Fingerprint scanner** (code from Admin → Connectors) captures live, like a PC with the SignDesk
+  Connector, and can fill **Live fingerprint scanner only** fields.
 
 ## Users and roles
 

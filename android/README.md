@@ -26,7 +26,7 @@ cd android
 2. Open **SignDesk Signer** and enter the server address, e.g. `https://sign.yourcompany.com`.
    While testing on the office network you can use the PC running SignDesk: `http://<PC IP address>:5173`
    (`npm run dev`) or `http://<PC IP address>:4000` (after `npm run build`). The PC's firewall must allow it.
-3. To change the server later: **Server settings** at the bottom of the sign-in screen.
+3. To change the server later: **Settings → Server address** at the bottom of the sign-in screen.
 
 Use **https** for real use: the app allows plain http only so it can be tested on a local network.
 
@@ -41,11 +41,32 @@ To add ZKTeco support (ZK9500, SLK20R, Live20R … connected with a USB-OTG cabl
    (see `app/libs/README.md`).
 3. Rebuild. `app/build.gradle` then compiles in `src/zkteco/java/.../ZkFingerprintReader.java`.
 
-The driver finds any USB device from ZKTeco (vendor id 0x1B55), asks Android for permission to use it, captures one
-image and stamps it into the document. It does not store or match fingerprint templates.
+The driver finds any USB device from ZKTeco (vendor id 0x1B55), asks Android for permission to use it and captures one
+image. It does not extract, store or match fingerprint templates.
+
+### Live capture (pair the tablet)
+
+Pair the tablet so its captures are recorded as live scanner captures, and so it can fill fields set to **Live
+fingerprint scanner only**:
+
+1. An administrator registers the tablet in SignDesk: **Admin → Connectors → Register connector** (e.g. "Reception
+   tablet"). Do this in the tablet's browser so the pairing code can be copied on the tablet itself. Don't send the code
+   by email or chat.
+2. In the app: **Settings → Fingerprint scanner**, paste the code, tap **Pair**. The app checks the code with the
+   server before saving it.
+
+The tablet then works like a PC running the SignDesk Connector: the signing page opens a capture session on the
+server, the app captures and sends the image straight to the server (signed with the tablet's key), and the page only
+shows the server's preview. The key is kept encrypted with the Android Keystore; the web pages never see it.
+**Settings → Fingerprint scanner → Unpair** removes it from the tablet; revoke the connector in Admin → Connectors to
+stop the old code working anywhere. After changing the server address, pair again.
+
+Without pairing, thumbprint fields keep the older **Scanner on this device** option: the image is passed to the page
+and sent like an uploaded image.
 
 **Not yet tested with a real scanner or with the SDK files**: ZKTeco's class names can differ between SDK versions.
-If the build fails on that file, compare it with the sample app included in the SDK.
+If the build fails on that file, compare it with the sample app included in the SDK. The rest of the live capture
+(pairing, signing requests, the capture flow) has unit tests: `./gradlew testDebugUnitTest`.
 
 iPhones and iPads can't use these USB scanners; signers there can photograph their thumbprint instead.
 

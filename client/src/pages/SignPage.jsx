@@ -237,7 +237,9 @@ export default function SignPage() {
       for (const f of fields) {
         const v = values[f.id];
         if (!v) continue;
-        payload[f.id] = isImageField(f.type) ? { image: v.image, meta: v.meta } : { text: v.text };
+        // A live scanner capture is sent by reference: the server already holds the image.
+        if (v.biometricSessionId) payload[f.id] = { biometricSessionId: v.biometricSessionId };
+        else payload[f.id] = isImageField(f.type) ? { image: v.image, meta: v.meta } : { text: v.text };
       }
       const r = await api(`/sign/${token}/submit`, { method: 'POST', headers, body: { consent: true, values: payload, saveDetails } });
       setState({ phase: 'done', completed: r.completed });
@@ -338,8 +340,10 @@ export default function SignPage() {
       {modal?.kind === 'PRINT' && (
         <FingerprintCapture
           finger={modal.field.type === 'FINGERPRINT'}
+          scannerOnly={modal.field.capturePolicy === 'scanner'}
+          live={{ token, headers, fieldId: modal.field.id, consentText: info.biometric?.consentText }}
           onClose={() => setModal(null)}
-          onDone={({ image, meta }) => { setValue(modal.field.id, { image, meta }); setModal(null); }}
+          onDone={({ image, meta, biometricSessionId }) => { setValue(modal.field.id, { image, meta, biometricSessionId }); setModal(null); }}
         />
       )}
       {modal?.kind === 'SAVE_DETAILS' && (

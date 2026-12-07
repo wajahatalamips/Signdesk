@@ -40,6 +40,7 @@ export const PERMISSIONS = [
   { key: 'teams.manage', group: 'Administration', label: 'Manage teams and their members' },
   { key: 'roles.manage', group: 'Administration', label: 'Create and edit custom roles' },
   { key: 'activity.view_all', group: 'Administration', label: 'See all activity' },
+  { key: 'connectors.manage', group: 'Administration', label: 'Register and revoke fingerprint scanner connectors' },
 ];
 export const PERMISSION_KEYS = PERMISSIONS.map((p) => p.key);
 const KNOWN = new Set(PERMISSION_KEYS);
@@ -55,7 +56,7 @@ export const SYSTEM_ROLES = {
   ADMIN: {
     name: 'Admin',
     description: 'Manages users, teams, roles and employees, and can open every document. Sends documents like a Sender and manages documents of teams they are in.',
-    permissions: [...SENDER, 'documents.view_all', 'team_documents.view', 'team_documents.manage', 'employees.view', 'employees.manage', 'signer_app.unlock', 'document_types.manage', 'users.manage', 'teams.manage', 'roles.manage'],
+    permissions: [...SENDER, 'documents.view_all', 'team_documents.view', 'team_documents.manage', 'employees.view', 'employees.manage', 'signer_app.unlock', 'document_types.manage', 'users.manage', 'teams.manage', 'roles.manage', 'connectors.manage'],
   },
   AUDITOR: {
     name: 'Auditor',
@@ -103,7 +104,7 @@ export const canAny = (u, perms) => perms.some((p) => can(u, p));
 export const withinOwn = (u, perms) => isSuperAdmin(u) || perms.every((p) => can(u, p));
 
 // Permissions that open the Admin page.
-export const ADMIN_PAGE_PERMISSIONS = ['users.manage', 'teams.manage', 'roles.manage', 'activity.view_all', 'documents.view_all', 'document_types.manage'];
+export const ADMIN_PAGE_PERMISSIONS = ['users.manage', 'teams.manage', 'roles.manage', 'activity.view_all', 'documents.view_all', 'document_types.manage', 'connectors.manage'];
 
 /* ------------------------------------------------------------------ access levels */
 

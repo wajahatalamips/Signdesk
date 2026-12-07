@@ -5,9 +5,14 @@
 // web page calls that service. Each driver below wraps one vendor service and returns a PNG
 // data URL plus quality info.
 //
+// "connector" (the SignDesk Connector for the ZK9500) is the supported scanner path; secugen and mantra
+// are other vendors' local services (VITE_FP_DRIVERS chooses which are offered).
+//
 // Driver endpoints can be overridden at build time with VITE_FP_* environment variables.
 // Verify the endpoint and response format against your device's SDK documentation; vendors
 // occasionally change ports or field names between versions.
+
+import { CONNECTOR_URL, NATIVE_CONNECTOR, appPaired } from './connector.js';
 
 const env = import.meta.env;
 
@@ -76,6 +81,15 @@ function serviceError(driver, err) {
 }
 
 export const DRIVERS = {
+  // ZKTeco ZK9500 through the SignDesk Connector (Windows). Unlike the drivers below, the image goes
+  // from the connector to the server, bound to a single-use capture session; see lib/connector.js.
+  connector: {
+    id: 'connector',
+    name: NATIVE_CONNECTOR ? 'Fingerprint scanner on this device' : 'Fingerprint scanner (SignDesk Connector)',
+    url: NATIVE_CONNECTOR ? 'the SignDesk app' : CONNECTOR_URL,
+    live: true,
+  },
+
   // SecuGen Hamster series via SecuGen WebAPI (SgiBioSrv).
   secugen: {
     id: 'secugen',
@@ -165,12 +179,15 @@ export const DRIVERS = {
 };
 
 // Inside the SignDesk Android app the device's own scanner comes first (plus upload/camera as a fallback).
+// A device paired for live capture (Settings → Fingerprint scanner in the app) uses the connector flow,
+// so captures are recorded as live scanner captures; otherwise the older image-only 'android' driver.
 const inApp = typeof window !== 'undefined' && !!window.SignDeskNative?.captureFingerprint;
-const enabled = (inApp ? 'android,upload' : (env.VITE_FP_DRIVERS || 'secugen,mantra,upload'))
+const appDriver = appPaired() ? 'connector' : 'android';
+const enabled = (inApp ? `${appDriver},upload` : (env.VITE_FP_DRIVERS || 'connector,secugen,mantra,upload'))
   .split(',').map((s) => s.trim()).filter((d) => DRIVERS[d] && (d !== 'android' || inApp));
 export const ENABLED_DRIVERS = enabled.length ? enabled : ['upload'];
 // Phones/tablets in a normal browser can't reach PC scanner services: start with photo/upload there.
 const touchOnly = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches && !window.matchMedia?.('(pointer: fine)').matches;
-export const DEFAULT_DRIVER = inApp ? 'android'
+export const DEFAULT_DRIVER = inApp ? appDriver
   : touchOnly && ENABLED_DRIVERS.includes('upload') ? 'upload'
   : ENABLED_DRIVERS.includes(env.VITE_FP_DEFAULT) ? env.VITE_FP_DEFAULT : ENABLED_DRIVERS[0];

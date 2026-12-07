@@ -192,11 +192,29 @@ export default function DocumentDetail() {
             <div className={`alert ${audit.integrity.valid ? 'success' : 'error'} small`}>
               {audit.integrity.valid ? '✓ Audit trail intact: every entry is chained to the one before it.' : `⚠ The audit trail was altered (entry ${audit.integrity.brokenAt}).`}
             </div>
+            {audit.seal && (
+              <div className={`alert ${audit.seal.valid && audit.seal.sha256Matches ? 'success' : 'error'} small`}>
+                {audit.seal.valid && audit.seal.sha256Matches
+                  ? `✓ Signed PDF verified: the digital seal${audit.seal.signer ? ` (${audit.seal.signer})` : ''} covers the whole file, and the file hasn't changed since it was sealed.`
+                  : `⚠ The signed PDF failed verification: ${!audit.seal.sha256Matches ? 'the stored file differs from the one that was sealed' : audit.seal.reason || 'the seal is not valid'}.`}
+              </div>
+            )}
             <ol className="timeline">
               {audit.events.map((e) => (
                 <li key={e.id}>
                   <div><b>{e.action}</b></div>
                   <div className="small">{e.actor}</div>
+                  {e.details?.imageSha256 && (
+                    <div className="small">
+                      Scanner {e.details.device}{e.details.serial ? ` (serial ${e.details.serial})` : ''} · {e.details.width} × {e.details.height} px
+                      {' '}· image SHA-256 <span className="mono" title={e.details.imageSha256}>{e.details.imageSha256.slice(0, 16)}…</span>
+                    </div>
+                  )}
+                  {e.details?.thumbprints?.filter((t) => t.method === 'scanner').map((t) => (
+                    <div key={t.biometricSessionId} className="small">
+                      {t.type === 'FINGERPRINT' ? 'Fingerprint' : 'Thumbprint'} captured live on {t.device}{t.serial ? ` (serial ${t.serial})` : ''}
+                    </div>
+                  ))}
                   {e.details?.signerApp && (
                     <div className="small">In the signer app, unlocked by <b>{e.details.signerApp.unlockedBy?.name}</b>{e.details.signerApp.employee ? ` · employee ${e.details.signerApp.employee.code}` : ''}</div>
                   )}

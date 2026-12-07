@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RootNamespace>SignDesk.Connector</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Kestrel for the loopback API the signing page talks to (no URL ACL or admin rights needed). -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SignDesk.Connector.Tests" />
+    <InternalsVisibleTo Include="SignDeskScannerCheck" />
+  </ItemGroup>
+</Project>

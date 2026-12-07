@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { query, tx } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
-import { FIELD_TYPES, TEXT_FIELD_TYPES } from '../services/fieldTypes.js';
+import { FIELD_TYPES, TEXT_FIELD_TYPES, PRINT_FIELD_TYPES } from '../services/fieldTypes.js';
 import {
   can, documentAccess, documentCapabilities, DOC_LEVEL_NAME, DOCUMENT_LEVEL_SQL, documentLevelParams,
 } from '../services/permissions.js';
@@ -16,6 +16,7 @@ import { parse, badRequest, notFound, conflict, forbidden } from '../http.js';
 import { logEvent, getEvents, verifyChain } from '../services/audit.js';
 import { inspectPdf } from '../services/pdf.js';
 import { saveFile, readFile, deleteFile, sha256 } from '../services/storage.js';
+import { verifySealedPdf } from '../services/pdf.js';
 import {
   loadDocument, loadRecipients, loadFields, publicDocument, publicField, signingLink, finalizeIfComplete,
 } from '../services/documents.js';
@@ -208,6 +209,7 @@ const setupSchema = z.object({
     fontSize: z.number().min(4).max(72).optional().nullable(),   // points; null = automatic
     defaultValue: z.string().max(500).optional().nullable(),     // pre-filled by the sender (NAME, TEXT)
     locked: z.boolean().optional(),                              // signer cannot change defaultValue
+    capturePolicy: z.enum(['scanner']).optional().nullable(),    // thumbprint/fingerprint: live scanner only
   })).max(500),
 });
 
@@ -294,10 +296,11 @@ documentsRouter.put('/:id/setup', async (req, res) => {
     }
     for (const f of body.fields) {
       await c.query(
-        `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
         [doc.id, idByKey.get(f.recipientKey), f.type, f.page, f.x, f.y, f.width, f.height,
-          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)],
+          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f),
+          PRINT_FIELD_TYPES.includes(f.type) ? f.capturePolicy ?? null : null],
       );
     }
     await c.query(`UPDATE documents SET title = $2, signing_order = $3,
@@ -407,8 +410,14 @@ documentsRouter.get('/:id/fields/:fid/image', async (req, res) => {
 documentsRouter.get('/:id/audit', async (req, res) => {
   const doc = await accessDocument(req);
   const events = await getEvents(doc.id);
+  let seal = null;
+  if (doc.final_file) {
+    const buf = await readFile(doc.final_file);
+    seal = { ...verifySealedPdf(buf), sha256Matches: sha256(buf) === doc.final_sha256 };
+  }
   res.json({
     integrity: verifyChain(doc.id, events),
+    seal,
     events: events.map((e) => ({
       id: e.id, recipientId: e.recipient_id, actor: e.actor, action: e.action, ip: e.ip,
       userAgent: e.user_agent, details: e.details, createdAt: e.created_at, hash: e.hash,

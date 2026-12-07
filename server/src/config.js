@@ -49,4 +49,16 @@ export const config = {
   serveClient: process.env.SERVE_CLIENT !== 'false',
   clientDist: path.resolve(root, '..', 'client', 'dist'),
   trustProxy: process.env.TRUST_PROXY || (isProd ? '1' : 'loopback'),
+  biometric: {
+    // 64 hex characters (32 bytes) used to encrypt temporary fingerprint images and connector keys.
+    // Empty: derived from JWT_SECRET (changing JWT_SECRET then invalidates registered connectors).
+    key: process.env.BIOMETRIC_KEY || '',
+    // How long a connector has to deliver a capture, and the signer to finish signing with it.
+    captureSeconds: Number(process.env.BIOMETRIC_CAPTURE_SECONDS) || 90,
+    sessionMinutes: Number(process.env.BIOMETRIC_SESSION_MINUTES) || 20,
+    // Capture-session metadata (never images) is deleted after this many days. 0 = keep.
+    retentionDays: Number(process.env.BIOMETRIC_RETENTION_DAYS ?? 365),
+    // Max clock difference accepted on connector request signatures.
+    clockSkewSeconds: 300,
+  },
 };

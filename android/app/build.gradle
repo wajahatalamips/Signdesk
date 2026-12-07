@@ -49,4 +49,8 @@ android {
 dependencies {
     implementation 'androidx.core:core:1.13.1'
     if (hasZkSdk) implementation zkLibs
+
+    // JVM unit tests (app/src/test): request signing, PNG, pairing codes, the capture flow.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'   // real org.json (android.jar only has stubs on the JVM)
 }

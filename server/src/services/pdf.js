@@ -2,6 +2,8 @@ import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 import { pdflibAddPlaceholder } from '@signpdf/placeholder-pdf-lib';
 import { P12Signer } from '@signpdf/signer-p12';
 import { SignPdf } from '@signpdf/signpdf';
+import forge from 'node-forge';
+import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { getSigningCert } from './certificate.js';
 import { readFile } from './storage.js';
@@ -140,7 +142,9 @@ async function appendCertificate(pdfDoc, { document, recipients, fields, events 
     if (r.signer_user_agent) text(`Device: ${r.signer_user_agent}`, { size: 7, maxW: 300 });
     if (thumb?.value_meta) {
       const m = thumb.value_meta;
-      text(`${thumb.type === 'FINGERPRINT' ? 'Fingerprint' : 'Thumbprint'}: ${[m.device, m.quality != null ? `quality ${m.quality}` : null].filter(Boolean).join(', ')}`, { size: 8, maxW: 300 });
+      const how = m.method === 'scanner' ? 'captured live with scanner'
+        : m.method === 'upload' ? 'uploaded image' : null;
+      text(`${thumb.type === 'FINGERPRINT' ? 'Fingerprint' : 'Thumbprint'}: ${[how, m.device, m.serial ? `serial ${m.serial}` : null, m.quality != null ? `quality ${m.quality}` : null].filter(Boolean).join(', ')}`, { size: 8, maxW: 300 });
     }
     let imgX = M + 320;
     for (const f of [sig, thumb].filter(Boolean)) {
@@ -194,4 +198,35 @@ export async function buildFinalPdf({ document, recipients, fields, events }) {
   const withPlaceholder = Buffer.from(await pdfDoc.save({ useObjectStreams: false }));
   const signer = new P12Signer(p12, { passphrase });
   return Buffer.from(await new SignPdf().sign(withPlaceholder, signer));
+}
+
+/**
+ * Check a sealed PDF: the signature's byte ranges must cover the whole file except the signature
+ * itself, the embedded message digest must match those bytes, and the signature over the signed
+ * attributes must verify with the embedded certificate. Returns { valid, reason?, signer? }.
+ */
+export function verifySealedPdf(buf) {
+  const text = buf.toString('latin1');
+  const all = [...text.matchAll(/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g)];
+  if (!all.length) return { valid: false, reason: 'No signature found' };
+  const [a, b, c, d] = all.at(-1).slice(1).map(Number);
+  if (a !== 0 || c + d !== buf.length || b >= c) return { valid: false, reason: 'The signature does not cover the whole file' };
+  // The signature is zero-padded to the reserved size; parse the DER and ignore the padding.
+  const hex = text.slice(b + 1, c - 1);
+  try {
+    const p7 = forge.pkcs7.messageFromAsn1(forge.asn1.fromDer(forge.util.hexToBytes(hex), { strict: false, parseAllBytes: false }));
+    const attrs = p7.rawCapture.authenticatedAttributes;
+    const mdAttr = attrs.find((x) => forge.asn1.derToOid(x.value[0].value) === forge.pki.oids.messageDigest);
+    const embedded = Buffer.from(mdAttr.value[1].value[0].value, 'binary').toString('hex');
+    const actual = crypto.createHash('sha256').update(buf.subarray(a, a + b)).update(buf.subarray(c, c + d)).digest('hex');
+    if (embedded !== actual) return { valid: false, reason: 'The document was changed after it was sealed' };
+    const set = forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SET, true, attrs);
+    const md = forge.md.sha256.create();
+    md.update(forge.asn1.toDer(set).getBytes());
+    const cert = p7.certificates[0];
+    if (!cert.publicKey.verify(md.digest().getBytes(), p7.rawCapture.signature)) return { valid: false, reason: 'The seal signature does not verify' };
+    return { valid: true, signer: cert.subject.getField('CN')?.value ?? null };
+  } catch (e) {
+    return { valid: false, reason: `Unreadable signature: ${e.message}` };
+  }
 }
