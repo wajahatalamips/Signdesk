@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { openedFromApp } from '../lib/signerApp.js';
+import { getSession as getAppSession, openedFromApp } from '../lib/signerApp.js';
 import { api, downloadFile, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
 import SignaturePad from '../components/SignaturePad.jsx';
 import FingerprintCapture from '../components/FingerprintCapture.jsx';
 import { useAuth } from '../auth.jsx';
-import { FIELD_TYPES, isImageField } from '../fields.js';
+import { FIELD_TYPES, isImageField, isEmployeeField, isPrintField } from '../fields.js';
 import {
   signerKey, getDeviceSignature, setDeviceSignature, forgetDeviceSignature,
   getAccountSignatures, saveAccountSignature, deleteAccountSignature,
@@ -41,7 +41,12 @@ export default function SignPage() {
   const [notice, setNotice] = useState('');
   const [filledFromSaved, setFilledFromSaved] = useState(0);
 
-  const headers = useMemo(() => (code ? { 'X-Access-Code': code } : {}), [code]);
+  // Opened from the signer app: send its session so the audit trail records who unlocked the app.
+  const headers = useMemo(() => {
+    const h = code ? { 'X-Access-Code': code } : {};
+    const app = openedFromApp() ? getAppSession() : null;
+    return app ? { ...h, 'X-Signer-App': app.token } : h;
+  }, [code]);
 
   const loadInfo = useCallback(async (accessCode = code) => {
     try {
@@ -53,7 +58,8 @@ export default function SignPage() {
       let fromSaved = 0;
       for (const f of d.fields) {
         const saved = savedSlot(f, d.saved)?.value;
-        if (f.defaultValue) initial[f.id] = { text: f.defaultValue };
+        if (isEmployeeField(f.type)) { if (d.employeeValues?.[f.type]) initial[f.id] = { text: d.employeeValues[f.type] }; }
+        else if (f.defaultValue) initial[f.id] = { text: f.defaultValue };
         else if (saved?.image) { initial[f.id] = { image: saved.image, meta: { method: 'saved' } }; fromSaved += 1; }
         else if (saved?.text) { initial[f.id] = { text: saved.text }; fromSaved += 1; }
         else if (f.type === 'NAME') initial[f.id] = { text: d.recipient.name };
@@ -183,7 +189,7 @@ export default function SignPage() {
       }
       setModal({ kind: f.type, field: f });
     }
-    else if (f.type === 'THUMBPRINT') setModal({ kind: 'THUMBPRINT', field: f });
+    else if (isPrintField(f.type)) setModal({ kind: 'PRINT', field: f });
     else if (f.type === 'CHECKBOX') setValue(f.id, { text: values[f.id]?.text === 'true' ? 'false' : 'true' });
   };
 
@@ -267,7 +273,7 @@ export default function SignPage() {
         <PdfViewer
           load={load}
           renderOverlay={(page, pageInfo) => fields.filter((f) => f.page === page).map((f) => (
-            <SignField key={f.id} f={f} scale={pageInfo.scale} value={values[f.id]} done={isDone(f)} onOpen={() => openField(f)} onText={(text) => setValue(f.id, { text })} />
+            <SignField key={f.id} f={f} scale={pageInfo.scale} value={values[f.id]} fromEmployee={!!info.employeeValues?.[f.type]} done={isDone(f)} onOpen={() => openField(f)} onText={(text) => setValue(f.id, { text })} />
           ))}
         />
       </div>
@@ -281,8 +287,8 @@ export default function SignPage() {
         </div>
         <label className="check consent">
           <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
-          I agree to sign this document electronically and that my electronic signature and thumbprint are as valid as handwritten ones.
-          {info.canSaveDetails && <span className="muted"> Your signature, initials and details are saved to fill in future documents from this sender; thumbprints are never saved.</span>}
+          I agree to sign this document electronically and that my electronic signature, thumbprint and fingerprint are as valid as handwritten ones.
+          {info.canSaveDetails && <span className="muted"> Your signature, initials and details are saved to fill in future documents from this sender; thumbprints and fingerprints are never saved.</span>}
         </label>
         {error && <div className="alert error small">{error}</div>}
         <button type="button" className="btn primary" disabled={busy || remaining.length > 0 || !consent} onClick={finish}>
@@ -329,8 +335,9 @@ export default function SignPage() {
           }}
         />
       )}
-      {modal?.kind === 'THUMBPRINT' && (
+      {modal?.kind === 'PRINT' && (
         <FingerprintCapture
+          finger={modal.field.type === 'FINGERPRINT'}
           onClose={() => setModal(null)}
           onDone={({ image, meta }) => { setValue(modal.field.id, { image, meta }); setModal(null); }}
         />
@@ -364,7 +371,7 @@ export default function SignPage() {
   );
 }
 
-function SignField({ f, scale, value, done, onOpen, onText }) {
+function SignField({ f, scale, value, done, onOpen, onText, fromEmployee }) {
   const style = {
     left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.width * 100}%`, height: `${f.height * 100}%`,
     '--fh': `${f.height * 100}cqh`,
@@ -377,7 +384,7 @@ function SignField({ f, scale, value, done, onOpen, onText }) {
   if (isImageField(f.type)) {
     return (
       <button type="button" className={cls} style={style} data-field={f.id} onClick={onOpen} title={t.label}>
-        {value?.image ? <img src={value.image} alt={t.label} /> : <span className="sign-field-cta">{f.type === 'THUMBPRINT' ? '◉ Thumbprint' : `✍ ${t.label}`}</span>}
+        {value?.image ? <img src={value.image} alt={t.label} /> : <span className="sign-field-cta">{isPrintField(f.type) ? `${t.icon} ${t.label}` : `✍ ${t.label}`}</span>}
       </button>
     );
   }
@@ -391,6 +398,9 @@ function SignField({ f, scale, value, done, onOpen, onText }) {
   if (f.type === 'DATE') {
     return <div className={cls} style={style} data-field={f.id} title="Date signed (set automatically)"><span className="sign-text" style={textStyle}>{value?.text}</span></div>;
   }
+  if (fromEmployee) {
+    return <div className={`${cls} locked`} style={style} data-field={f.id} title={`${t.label}, from your employee record`}><span className="sign-text" style={textStyle}>{value?.text}</span></div>;
+  }
   if (f.locked && f.defaultValue) {
     return <div className={`${cls} locked`} style={style} data-field={f.id} title="Filled in by the sender"><span className="sign-text" style={textStyle}>{f.defaultValue}</span></div>;
   }
@@ -400,8 +410,9 @@ function SignField({ f, scale, value, done, onOpen, onText }) {
         className="sign-input"
         style={textStyle}
         value={value?.text || ''}
-        placeholder={f.label || t.label}
+        placeholder={f.label || (f.type === 'CNIC' ? '12345-1234567-1' : t.label)}
         maxLength={f.type === 'NAME' ? 200 : 500}
+        inputMode={f.type === 'CNIC' || f.type === 'EMPLOYEE_ID' ? 'numeric' : f.type === 'EMAIL' ? 'email' : undefined}
         onChange={(e) => onText(e.target.value)}
       />
     </div>

@@ -8,9 +8,11 @@ import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.text.InputType;
-import android.view.ViewGroup;
+import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -21,6 +23,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import androidx.core.content.FileProvider;
 
@@ -45,6 +48,8 @@ public class MainActivity extends Activity {
     private static final String PREFS = "signdesk";
     private static final String KEY_SERVER = "server";
     private static final int REQ_FILE = 1;
+    private static final long SLOW_MS = 6_000;      // "still connecting" hint
+    private static final long TIMEOUT_MS = 30_000;  // give up and show the error (a firewall can make loads hang)
 
     private WebView web;
     private String server;                      // e.g. https://sign.example.com (no trailing slash)
@@ -53,12 +58,26 @@ public class MainActivity extends Activity {
     private Uri cameraPhoto;
     private volatile String currentUrl;          // page now shown; the bridge only serves our server's pages
 
+    private View splash;
+    private View splashProgress;
+    private TextView splashStatus;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean loadFailed;
+    private final Runnable slowHint = () -> setSplash(true, "Still connecting…\nThis can take a moment on a slow network.");
+    private final Runnable giveUp = () -> {
+        if (web == null) return;
+        web.stopLoading();
+        failLoad("The server did not respond.");
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        web = new WebView(this);
-        web.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setContentView(web);
+        setContentView(R.layout.activity_main);
+        web = findViewById(R.id.web);
+        splash = findViewById(R.id.splash);
+        splashProgress = findViewById(R.id.splash_progress);
+        splashStatus = findViewById(R.id.splash_status);
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -77,8 +96,10 @@ public class MainActivity extends Activity {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         server = prefs.getString(KEY_SERVER, BuildConfig.DEFAULT_SERVER);
         if (savedInstanceState != null) {
+            splash.setVisibility(View.GONE);
             web.restoreState(savedInstanceState);
         } else if (server == null || server.isEmpty()) {
+            setSplash(false, "");
             askForServer(false);
         } else {
             openHome();
@@ -86,7 +107,45 @@ public class MainActivity extends Activity {
     }
 
     private void openHome() {
+        loadFailed = false;
+        stopTimers();
+        splash.animate().cancel();
+        splash.setAlpha(1f);
+        splash.setVisibility(View.VISIBLE);
+        setSplash(true, "Connecting to " + Uri.parse(server).getHost() + "…");
+        handler.postDelayed(slowHint, SLOW_MS);
+        handler.postDelayed(giveUp, TIMEOUT_MS);
         web.loadUrl(server + "/app");
+    }
+
+    /** Loading-screen text, with or without the spinner. */
+    private void setSplash(boolean busy, String status) {
+        splashProgress.setVisibility(busy ? View.VISIBLE : View.INVISIBLE);
+        splashStatus.setText(status);
+    }
+
+    private void stopTimers() {
+        handler.removeCallbacks(slowHint);
+        handler.removeCallbacks(giveUp);
+    }
+
+    /** The page is up: fade the loading screen away. */
+    private void hideSplash() {
+        stopTimers();
+        if (splash.getVisibility() != View.VISIBLE) return;
+        splash.animate().alpha(0f).setDuration(250).withEndAction(() -> splash.setVisibility(View.GONE)).start();
+    }
+
+    /** The first load failed: keep the loading screen (not the browser's error page) behind the error. */
+    private void failLoad(String why) {
+        if (loadFailed) return;
+        loadFailed = true;
+        stopTimers();
+        splash.animate().cancel();
+        splash.setAlpha(1f);
+        splash.setVisibility(View.VISIBLE);
+        setSplash(false, "Couldn't connect");
+        showLoadError(why);
     }
 
     private boolean isOurs(Uri uri) {
@@ -139,7 +198,8 @@ public class MainActivity extends Activity {
         if (isFinishing()) return;
         new AlertDialog.Builder(this)
                 .setTitle("Can't reach SignDesk")
-                .setMessage("Could not open " + server + ".\n\n" + what + "\n\nCheck the internet connection and the server address.")
+                .setMessage("Could not open " + server + ".\n\n" + what + "\n\nCheck that this device is on the network (for an office server: the same Wi-Fi as the server)"
+                        + " and that the server address is right.")
                 .setPositiveButton("Try again", (d, w) -> openHome())
                 .setNeutralButton("Server settings", (d, w) -> askForServer(true))
                 .setCancelable(false)
@@ -161,7 +221,13 @@ public class MainActivity extends Activity {
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (request.isForMainFrame()) showLoadError(String.valueOf(error.getDescription()));
+            if (request.isForMainFrame()) failLoad(String.valueOf(error.getDescription()));
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            super.onPageFinished(view, url);
+            if (!loadFailed) hideSplash();
         }
 
         @Override
@@ -299,6 +365,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopTimers();
         if (reader != null) reader.close();
         web.destroy();
         super.onDestroy();

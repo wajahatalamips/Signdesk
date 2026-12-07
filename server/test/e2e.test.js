@@ -1271,34 +1271,63 @@ test('document types: built-ins, add missing ones, templates pass them on, chang
   assert.equal(r.body.document.typeId, null);
 });
 
-test('signer app: CNIC + access code, pending and signed lists, lockout, code changes end sessions', async () => {
+test('signer app: employee CNIC + staff access code, lists, audit, lockout, sessions end with the staff code', async () => {
   const stamp = Date.now();
-  cookie = '';
-  let r = await api('/api/auth/register', { method: 'POST', body: { name: 'Appmanager', email: `appmanager+${stamp}@example.com`, password: 'password123' } });
-  await setRole(r.body.user.id, 'MANAGER');
-  const managerCookie = cookie;
+  const reg = async (name, key) => {
+    cookie = '';
+    const r = await api('/api/auth/register', { method: 'POST', body: { name, email: `${name.toLowerCase()}+${stamp}@example.com`, password: 'password123' } });
+    if (key) await setRole(r.body.user.id, key);
+    return { id: r.body.user.id, cookie };
+  };
+  const admin = await reg('Appadmin', 'ADMIN');
+  const manager = await reg('Appmanager', 'MANAGER');
+  const sender = await reg('Appsender', 'SENDER');
 
+  cookie = manager.cookie;
   const digits = String(stamp).slice(-13).padStart(13, '4');
   const email = `worker+${stamp}@example.com`;
-  r = await api('/api/employees', { method: 'POST', body: { employeeCode: `APP-${stamp}`, fullName: 'Bilal Ahmed', cnic: digits, email, accessCode: '4321' } });
+  let r = await api('/api/employees', { method: 'POST', body: { employeeCode: `APP-${stamp}`, fullName: 'Bilal Ahmed', cnic: digits, email } });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   const emp = r.body.employee;
-  assert.equal(emp.appAccess.hasCode, true);
+  assert.equal(emp.appLockedUntil, null);
+
+  // Admins set staff codes in Admin → Users. Codes are unique and at least 6 characters.
+  const mcode = `M${String(stamp).slice(-7)}`;
+  cookie = admin.cookie;
+  const setCode = (userId, accessCode) => api(`/api/admin/users/${userId}/access-code`, { method: 'PUT', body: { accessCode } });
+  assert.equal((await setCode(manager.id, '12345')).status, 400);
+  r = await setCode(manager.id, mcode);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.user.accessCode.set, true);
+  r = await setCode(sender.id, mcode);
+  assert.equal(r.status, 409);
+  assert.doesNotMatch(r.body.error, /Appmanager/);
+  const scode = `S${String(stamp).slice(-7)}`;
+  assert.equal((await setCode(sender.id, scode)).status, 200);
+  cookie = manager.cookie;
+  assert.notEqual((await api('/api/auth/me')).body.user.accessCodeSetAt, null);
+  assert.equal((await setCode(sender.id, 'ABCDEFG')).status, 403);  // only users.manage
 
   const app = (path, opts = {}, token) => api(`/api/signer-app${path}`, { ...opts, auth: false, headers: token ? { authorization: `Bearer ${token}` } : {} });
   assert.equal((await app('/check', { method: 'POST', body: { cnic: '123' } })).status, 400);
   assert.equal((await app('/check', { method: 'POST', body: { cnic: emp.cnic } })).status, 200);
-  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: 'wrong' } })).status, 401);
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: 'wrong-code' } })).status, 401);
+  // A Sender's code doesn't unlock: their role lacks signer_app.unlock.
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: scode } })).status, 401);
+  r = await app('/login', { method: 'POST', body: { cnic: '9999999999999', accessCode: mcode } });
+  assert.equal(r.status, 401);
+  assert.match(r.body.error, /No employee/);
   assert.equal((await app('/documents')).status, 401);
-  r = await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '4321' } });   // CNIC without dashes works too
-  assert.equal(r.status, 200);
+  r = await app('/login', { method: 'POST', body: { cnic: digits, accessCode: mcode } });   // CNIC without dashes works too
+  assert.equal(r.status, 200, JSON.stringify(r.body));
   let token = r.body.token;
   assert.equal(r.body.employee.fullName, 'Bilal Ahmed');
+  assert.equal(r.body.unlockedBy.name, 'Appmanager');
   r = await app('/documents', {}, token);
   assert.deepEqual([r.body.pending.length, r.body.signed.length], [0, 0]);
 
   // An agreement uploaded for the employee (linked directly) and another document sent to their email.
-  cookie = managerCookie;
+  cookie = manager.cookie;
   const src = await PDFDocument.create();
   src.addPage();
   const pdf = await src.save();
@@ -1312,7 +1341,8 @@ test('signer app: CNIC + access code, pending and signed lists, lockout, code ch
   const agreement = await upload(emp.id);
   const rid = agreement.recipients[0].id;
   r = await api(`/api/documents/${agreement.document.id}/setup`, { method: 'PUT', body: {
-    title: 'Agreement', signingOrder: false, recipients: [{ key: rid, name: 'Bilal Ahmed' }], fields: [field(rid)],
+    title: 'Agreement', signingOrder: false, recipients: [{ key: rid, name: 'Bilal Ahmed' }],
+    fields: [field(rid), ...['EMPLOYEE_CODE', 'CNIC', 'FATHER_NAME', 'EMAIL', 'FINGERPRINT'].map((type) => ({ ...field(rid), type, fontSize: 9 }))],
   } });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal((await api(`/api/documents/${agreement.document.id}/send`, { method: 'POST', body: {} })).status, 200);
@@ -1336,31 +1366,73 @@ test('signer app: CNIC + access code, pending and signed lists, lockout, code ch
   assert.equal(byTitle.Policy.waitingFor, 'HR Officer');
   assert.ok(!r.body.pending.some((d) => d.title === draft.document.title));
 
-  // Once signed it moves to the signed list.
-  await pool.query(`UPDATE recipients SET status = 'SIGNED', signed_at = now() WHERE id = $1`, [rid]);
+  // Signing through the app records who unlocked it in the audit trail.
+  const signToken = byTitle.Agreement.signPath.slice(3);
+  // Employee fields come from the employee record (no father name on file: the signer types it).
+  r = await api(`/api/sign/${signToken}`, { auth: false });
+  assert.deepEqual(r.body.employeeValues, { EMPLOYEE_CODE: `APP-${stamp}`, CNIC: emp.cnic, EMAIL: email });
+  const ft = Object.fromEntries(r.body.fields.map((x) => [x.type, x.id]));
+  const values = {
+    [ft.SIGNATURE]: { image: pngDataUrl(16) },
+    [ft.FINGERPRINT]: { image: pngDataUrl(12), meta: { method: 'upload' } },
+    [ft.CNIC]: { text: '11111-1111111-1' },          // ignored: the employee's CNIC is used
+    [ft.EMPLOYEE_CODE]: { text: 'HACKED' },
+  };
+  r = await api(`/api/sign/${signToken}/submit`, { method: 'POST', auth: false, body: { consent: true, values, saveDetails: 'none' } });
+  assert.equal(r.status, 400);                       // father name is required and not on file
+  values[ft.FATHER_NAME] = { text: 'Ahmed Khan' };
+  r = await api(`/api/sign/${signToken}/submit`, {
+    method: 'POST', auth: false, headers: { 'x-signer-app': token },
+    body: { consent: true, values, saveDetails: 'none' },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  cookie = manager.cookie;
+  const stamped = Object.fromEntries((await api(`/api/documents/${agreement.document.id}`)).body.fields.map((x) => [x.type, x]));
+  assert.equal(stamped.CNIC.value, emp.cnic);
+  assert.equal(stamped.EMPLOYEE_CODE.value, `APP-${stamp}`);
+  assert.equal(stamped.FATHER_NAME.value, 'Ahmed Khan');
+  assert.equal(stamped.EMAIL.value, email);
+  assert.equal(stamped.FINGERPRINT.hasImage, true);
+  assert.equal(stamped.CNIC.fontSize, 9);
+  cookie = manager.cookie;
+  r = await api(`/api/documents/${agreement.document.id}/audit`);
+  const signedEvent = r.body.events.find((e) => e.action === 'Document signed');
+  assert.equal(signedEvent.details.signerApp.unlockedBy.name, 'Appmanager');
+  assert.equal(signedEvent.details.signerApp.employee.cnic, emp.cnic);
+
   r = await app('/documents', {}, token);
   assert.deepEqual(r.body.pending.map((d) => d.title), ['Policy']);
   assert.deepEqual(r.body.signed.map((d) => d.title), ['Agreement']);
 
-  // Five wrong codes lock the app for this employee, even with the right code.
-  for (let i = 0; i < 5; i++) assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: 'nope' } })).status, 401);
-  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '4321' } })).status, 429);
-  cookie = managerCookie;
-  assert.equal((await api(`/api/employees?q=${digits.slice(0, 5)}`)).body.employees.find((e) => e.id === emp.id).appAccess.locked, true);
-
-  // A new code unlocks and signs out existing sessions; removing it ends app access.
-  r = await api(`/api/employees/${emp.id}/access-code`, { method: 'PUT', body: { accessCode: '12' } });
-  assert.equal(r.status, 400);
-  r = await api(`/api/employees/${emp.id}/access-code`, { method: 'PUT', body: { accessCode: '9999' } });
+  // Five wrong codes lock this CNIC, even with a right code; an employee manager can lift it.
+  for (let i = 0; i < 5; i++) assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: 'nope-nope' } })).status, 401);
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: mcode } })).status, 429);
+  cookie = manager.cookie;
+  assert.notEqual((await api(`/api/employees/${emp.id}`)).body.employee.appLockedUntil, null);
+  r = await api(`/api/employees/${emp.id}/app-lock`, { method: 'DELETE' });
   assert.equal(r.status, 200);
-  assert.equal(r.body.employee.appAccess.locked, false);
+  assert.equal(r.body.employee.appLockedUntil, null);
+
+  // A new code for the staff member ends the sessions they unlocked; so does disabling them.
+  cookie = admin.cookie;
+  const mcode2 = `N${String(stamp).slice(-7)}`;
+  assert.equal((await setCode(manager.id, mcode2)).status, 200);
   assert.equal((await app('/documents', {}, token)).status, 401);
-  r = await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '9999' } });
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: mcode } })).status, 401);
+  r = await app('/login', { method: 'POST', body: { cnic: digits, accessCode: mcode2 } });
+  assert.equal(r.status, 200);
+  token = r.body.token;
+  assert.equal((await app('/me', {}, token)).body.unlockedBy.name, 'Appmanager');
+  assert.equal((await api(`/api/admin/users/${manager.id}`, { method: 'PATCH', body: { disabled: true } })).status, 200);
+  assert.equal((await app('/documents', {}, token)).status, 401);
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: mcode2 } })).status, 401);
+
+  // Logout ends a session (unlocked by the admin, who holds the permission too).
+  const acode = `A${String(stamp).slice(-7)}`;
+  assert.equal((await setCode(admin.id, acode)).status, 200);              // admins may set their own
+  r = await app('/login', { method: 'POST', body: { cnic: digits, accessCode: acode } });
   assert.equal(r.status, 200);
   token = r.body.token;
   assert.equal((await app('/logout', { method: 'POST' }, token)).status, 200);
   assert.equal((await app('/documents', {}, token)).status, 401);
-  cookie = managerCookie;
-  assert.equal((await api(`/api/employees/${emp.id}/access-code`, { method: 'PUT', body: { accessCode: '' } })).status, 200);
-  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '9999' } })).status, 401);
 });

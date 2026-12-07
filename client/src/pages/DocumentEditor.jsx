@@ -423,26 +423,31 @@ export default function DocumentEditor({ mode = 'document' }) {
 
         <section>
           <h4>Fields {activeRecipient && byKey[activeRecipient] && <span className="muted small">for {byKey[activeRecipient].name}</span>}</h4>
-          <div className="tool-grid">
-            {Object.entries(FIELD_TYPES).map(([type, t]) => (
-              <button
-                key={type}
-                type="button"
-                className={`tool ${tool === type ? 'active' : ''}`}
-                onClick={() => { setTool(tool === type ? null : type); setSheetOpen(false); }}
-                draggable={!!activeRecipient}
-                onDragStart={(e) => {
-                  e.dataTransfer.setData(FIELD_DRAG_TYPE, type);
-                  e.dataTransfer.effectAllowed = 'copy';
-                }}
-                title={`Drag onto the page to add a ${t.label.toLowerCase()} field`}
-                disabled={!activeRecipient}
-                style={activeRecipient ? { '--rc': byKey[activeRecipient]?.color } : undefined}
-              >
-                <span className="tool-icon">{t.icon}</span>{t.label}
-              </button>
-            ))}
-          </div>
+          {[['', Object.entries(FIELD_TYPES).filter(([, t]) => !t.group)], ['Employee details', Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'employee')]].map(([heading, entries]) => (
+            <div key={heading || 'fields'}>
+              {heading && <div className="tool-group" title="Filled in from the signer's employee record (or typed by signers who aren't employees)">{heading}</div>}
+              <div className="tool-grid">
+                {entries.map(([type, t]) => (
+                  <button
+                    key={type}
+                    type="button"
+                    className={`tool ${tool === type ? 'active' : ''}`}
+                    onClick={() => { setTool(tool === type ? null : type); setSheetOpen(false); }}
+                    draggable={!!activeRecipient}
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData(FIELD_DRAG_TYPE, type);
+                      e.dataTransfer.effectAllowed = 'copy';
+                    }}
+                    title={`Drag onto the page to add a ${t.label.toLowerCase()} field`}
+                    disabled={!activeRecipient}
+                    style={activeRecipient ? { '--rc': byKey[activeRecipient]?.color } : undefined}
+                  >
+                    <span className="tool-icon">{t.icon}</span>{t.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
           <p className="muted small">
             {tool
               ? `Click on the page to place a ${FIELD_TYPES[tool].label.toLowerCase()} field. Press Esc to stop.`

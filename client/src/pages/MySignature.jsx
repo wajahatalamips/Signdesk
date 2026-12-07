@@ -11,7 +11,7 @@ const KINDS = [
 ];
 
 export default function MySignature() {
-  const { user } = useAuth();
+  const { user, can } = useAuth();
   const [sigs, setSigs] = useState(null);
   const [editing, setEditing] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
@@ -87,6 +87,18 @@ export default function MySignature() {
 
       <h2 className="section-title">Password</h2>
       <ChangePassword />
+      {(can('signer_app.unlock') || user?.accessCodeSetAt) && (
+        <>
+          <h2 className="section-title">Signer app access code</h2>
+          <p className="muted">
+            {user?.accessCodeSetAt
+              ? <>You have an access code (set {new Date(user.accessCodeSetAt).toLocaleDateString()}). </>
+              : <>You don't have an access code yet. </>}
+            With it you unlock the signer app for an employee: they enter their CNIC, you enter your code.
+            To get a code or change it, ask an administrator.
+          </p>
+        </>
+      )}
 
       {editingKind && (
         <SignaturePad

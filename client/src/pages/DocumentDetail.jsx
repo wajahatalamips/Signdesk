@@ -5,7 +5,7 @@ import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
 import ShareModal from '../components/ShareModal.jsx';
 import { StatusBadge } from '../components/Layout.jsx';
-import { STATUS_LABEL } from '../fields.js';
+import { STATUS_LABEL, FIELD_TYPES, isPrintField } from '../fields.js';
 import { useAuth } from '../auth.jsx';
 import { TypeSelect, TypeBadge } from '../components/DocumentTypes.jsx';
 
@@ -173,9 +173,9 @@ export default function DocumentDetail() {
                         <figure key={f.id}>
                           <AuthedImage src={`/documents/${id}/fields/${f.id}/image`} alt={f.type} />
                           <figcaption className="small muted">
-                            {f.type === 'THUMBPRINT' ? 'Thumbprint' : f.type === 'INITIALS' ? 'Initials' : 'Signature'}
-                            {f.type === 'THUMBPRINT' && f.meta?.device ? ` · ${f.meta.device}` : ''}
-                            {f.type === 'THUMBPRINT' && f.meta?.quality != null ? ` · Q${f.meta.quality}` : ''}
+                            {FIELD_TYPES[f.type]?.label ?? f.type}
+                            {isPrintField(f.type) && f.meta?.device ? ` · ${f.meta.device}` : ''}
+                            {isPrintField(f.type) && f.meta?.quality != null ? ` · Q${f.meta.quality}` : ''}
                           </figcaption>
                         </figure>
                       ))}
@@ -197,6 +197,9 @@ export default function DocumentDetail() {
                 <li key={e.id}>
                   <div><b>{e.action}</b></div>
                   <div className="small">{e.actor}</div>
+                  {e.details?.signerApp && (
+                    <div className="small">In the signer app, unlocked by <b>{e.details.signerApp.unlockedBy?.name}</b>{e.details.signerApp.employee ? ` · employee ${e.details.signerApp.employee.code}` : ''}</div>
+                  )}
                   <div className="muted small">{new Date(e.createdAt).toLocaleString()}{e.ip ? ` · ${e.ip}` : ''}</div>
                 </li>
               ))}

@@ -1,6 +1,5 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import bcrypt from 'bcryptjs';
 import { query } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
 import { parse, notFound, conflict } from '../http.js';
@@ -26,11 +25,6 @@ const employeeSchema = z.object({
   email: z.union([z.literal(''), z.string().trim().toLowerCase().email('Enter a valid email').max(254)]).optional().nullable().transform((v) => v || null),
 });
 
-/** The access code the employee uses with their CNIC in the signer app. Empty = remove app access. */
-const accessCodeSchema = z.object({
-  accessCode: z.string().trim().max(32).refine((v) => v === '' || v.length >= 4, 'Use at least 4 characters'),
-});
-
 export const publicEmployee = (e, documents = []) => ({
   id: e.id,
   number: e.number,
@@ -39,11 +33,8 @@ export const publicEmployee = (e, documents = []) => ({
   fatherName: e.father_name,
   cnic: e.cnic,
   email: e.email,
-  appAccess: {
-    hasCode: !!e.access_code_hash,
-    setAt: e.access_code_set_at ?? null,
-    locked: !!(e.locked_until && new Date(e.locked_until) > new Date()),
-  },
+  // Locked for a while after repeated wrong access codes in the signer app.
+  appLockedUntil: e.locked_until && new Date(e.locked_until) > new Date() ? e.locked_until : null,
   createdAt: e.created_at,
   updatedAt: e.updated_at,
   documents,
@@ -91,14 +82,12 @@ employeesRouter.get('/:id', async (req, res) => {
 
 employeesRouter.post('/', requirePermission('employees.manage'), async (req, res) => {
   const b = parse(employeeSchema, req.body);
-  const { accessCode } = parse(accessCodeSchema, { accessCode: req.body?.accessCode ?? '' });
-  const hash = accessCode ? await bcrypt.hash(accessCode, 10) : null;
   let row;
   try {
     ({ rows: [row] } = await query(
-      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, created_by, access_code_hash, access_code_set_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END) RETURNING *`,
-      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, req.user.id, hash]));
+      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, req.user.id]));
   } catch (e) { throw uniqueError(e); }
   await logActivity({ user: req.user, action: 'Employee added', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   res.status(201).json({ employee: publicEmployee(row) });
@@ -118,17 +107,12 @@ employeesRouter.patch('/:id', requirePermission('employees.manage'), async (req,
   res.json({ employee: publicEmployee(row, docs.get(row.id) || []) });
 });
 
-employeesRouter.put('/:id/access-code', requirePermission('employees.manage'), async (req, res) => {
-  const { accessCode } = parse(accessCodeSchema, req.body);
-  const hash = accessCode ? await bcrypt.hash(accessCode, 10) : null;
+/** Lift the signer-app lock that wrong access codes put on this employee's CNIC. */
+employeesRouter.delete('/:id/app-lock', requirePermission('employees.manage'), async (req, res) => {
   const { rows: [row] } = await query(
-    `UPDATE employees SET access_code_hash = $2, access_code_set_at = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END,
-            failed_logins = 0, locked_until = NULL, updated_at = now()
-      WHERE id = $1 RETURNING *`, [parse(uuid, req.params.id), hash]);
+    'UPDATE employees SET failed_logins = 0, locked_until = NULL WHERE id = $1 RETURNING *', [parse(uuid, req.params.id)]);
   if (!row) throw notFound('Employee not found');
-  // A new or removed code signs the employee out of the app everywhere.
-  await query('DELETE FROM signer_sessions WHERE employee_id = $1', [row.id]);
-  await logActivity({ user: req.user, action: hash ? 'Signer app access code set' : 'Signer app access removed', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
+  await logActivity({ user: req.user, action: 'Signer app unlocked after wrong codes', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   const docs = await documentsFor([row.id]);
   res.json({ employee: publicEmployee(row, docs.get(row.id) || []) });
 });

@@ -4,7 +4,7 @@ import { useAuth } from '../auth.jsx';
 import { IDLE_MINUTES, getSession, nativeBridge, saveSession, signOut, signerApi } from '../lib/signerApp.js';
 
 /*
- * The signer app: CNIC -> access code -> documents waiting for a signature.
+ * The signer app: employee's CNIC -> a staff member's access code -> the employee's documents to sign.
  * Designed for phones and tablets (it is what the Android app shows), but works in any browser at /app.
  */
 export default function SignerApp() {
@@ -88,11 +88,11 @@ function SignIn({ onSignedIn }) {
         ) : (
           <form onSubmit={signIn}>
             <div className="sa-step">Step 2 of 2</div>
-            <h1>Enter your access code</h1>
-            <p className="muted">CNIC <b>{cnic}</b>. Your administrator gave you this code.</p>
-            <input ref={codeRef} className="input sa-big" type="password" autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} />
+            <h1>Staff access code</h1>
+            <p className="muted">CNIC <b>{cnic}</b>. Hand the device to a staff member (admin, manager or auditor) to enter <b>their own</b> access code.</p>
+            <input ref={codeRef} className="input sa-big" type="password" autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} aria-label="Staff access code" />
             {error && <div className="alert error">{error}</div>}
-            <button className="btn primary block sa-btn" disabled={busy || !code}>{busy ? 'Signing in…' : 'Sign in'}</button>
+            <button className="btn primary block sa-btn" disabled={busy || !code}>{busy ? 'Checking…' : 'Unlock'}</button>
             <button type="button" className="btn ghost block" onClick={() => { setStep('cnic'); setCode(''); setError(''); }}>Change CNIC</button>
           </form>
         )}
@@ -153,6 +153,7 @@ function DocumentList({ session, onSignedOut }) {
       <div className="sa-hello">
         <h1>Hello, {session.employee.fullName.split(' ')[0]}</h1>
         <p className="muted">{session.employee.employeeCode} · CNIC {session.employee.cnic}</p>
+        {session.unlockedBy && <p className="muted small">Unlocked by {session.unlockedBy.name}</p>}
       </div>
       <div className="segmented sa-tabs">
         <button type="button" className={tab === 'pending' ? 'active' : ''} onClick={() => setTab('pending')}>To sign ({pending.length})</button>

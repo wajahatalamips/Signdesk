@@ -14,6 +14,7 @@ import { logEvent } from '../services/audit.js';
 import { inspectPdf } from '../services/pdf.js';
 import { saveFile, readFile, deleteFile, sha256 } from '../services/storage.js';
 import { loadDocument, loadRecipients, loadFields, signingLink } from '../services/documents.js';
+import { TEXT_FIELD_TYPES } from '../services/fieldTypes.js';
 import { pdfUpload, resolveContact, FIELD_TYPES, teamFor, shareSchema, validateShares, accessList } from './documents.js';
 
 /*
@@ -270,7 +271,7 @@ templatesRouter.put('/:id/setup', async (req, res) => {
         `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [t.id, idByKey.get(f.roleKey), f.type, f.page, f.x, f.y, f.width, f.height,
-          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, ['NAME', 'DATE', 'TEXT'].includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)]);
+          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)]);
     }
     await c.query(
       `UPDATE templates SET title = $2, description = $3, signing_order = $4, shared = $5,

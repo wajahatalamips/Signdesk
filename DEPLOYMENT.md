@@ -38,7 +38,7 @@ All settings are environment variables, read from one file. The filled-in file i
 | Secret | Setting | Notes |
 |---|---|---|
 | Database password | `DATABASE_URL` | `postgres://signdesk:PASSWORD@host:5432/signdesk`. URL-encode special characters (`@` → `%40`, `:` → `%3A`, `/` → `%2F`, `#` → `%23`). |
-| Session signing key | `JWT_SECRET` | 64+ random characters (`openssl rand -hex 48`). Changing it signs everyone out. |
+| Session signing key | `JWT_SECRET` | 64+ random characters (`openssl rand -hex 48`). Changing it signs everyone out and invalidates every signer-app access code. |
 | First admin password | `SUPER_ADMIN_PASSWORD` | Used only to create the admin on first start. Remove it after the first sign-in. |
 | PDF seal certificate | `SIGNING_CERT_P12` + `SIGNING_CERT_PASSPHRASE` | Optional. Without it, a self-signed key is generated in `STORAGE_DIR/keys/`. |
 | Mail password | `SMTP_PASS` | Optional, for password-reset emails. |

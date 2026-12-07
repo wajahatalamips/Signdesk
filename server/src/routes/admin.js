@@ -6,6 +6,7 @@ import { requireAuth, requirePermission, publicUser, USER_SELECT, withAccess, lo
 import { parse, badRequest, forbidden, notFound, conflict } from '../http.js';
 import { deleteFile } from '../services/storage.js';
 import { logActivity } from '../services/activity.js';
+import { accessCodeSchema, codeHmac, CODE_TAKEN } from '../services/accessCodes.js';
 import {
   PERMISSIONS, ADMIN_PAGE_PERMISSIONS, withinOwn, cleanPermissions,
 } from '../services/permissions.js';
@@ -32,6 +33,7 @@ const adminUser = (u) => ({
   disabled: !!u.disabled_at,
   disabledAt: u.disabled_at,
   lastLoginAt: u.last_login_at,
+  accessCode: { set: !!u.access_code_hmac, setAt: u.access_code_set_at ?? null },
   documentCount: u.document_count ?? undefined,
   templateCount: u.template_count ?? undefined,
 });
@@ -97,14 +99,17 @@ adminRouter.post('/users', requirePermission('users.manage'), async (req, res) =
     password,
     roleId: uuid,
     teamIds: z.array(uuid).max(50).default([]),
+    accessCode: accessCodeSchema.default(''),
   }), req.body);
   const role = await loadRole(body.roleId);
   assertCanAssign(req.user, role);
+  const hmac = body.accessCode ? codeHmac(body.accessCode) : null;
   try {
     const id = await tx(async (c) => {
       const { rows } = await c.query(
-        'INSERT INTO users (email, name, password_hash, role_id) VALUES ($1,$2,$3,$4) RETURNING id',
-        [body.email, body.name, await bcrypt.hash(body.password, 12), role.id],
+        `INSERT INTO users (email, name, password_hash, role_id, access_code_hmac, access_code_set_at)
+         VALUES ($1,$2,$3,$4,$5, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END) RETURNING id`,
+        [body.email, body.name, await bcrypt.hash(body.password, 12), role.id, hmac],
       );
       for (const t of body.teamIds) {
         await c.query('INSERT INTO team_members (team_id, user_id) SELECT id, $2 FROM teams WHERE id = $1', [t, rows[0].id]);
@@ -115,7 +120,7 @@ adminRouter.post('/users', requirePermission('users.manage'), async (req, res) =
     await logActivity({ user: req.user, action: `Created account (${role.name})`, req, target: { type: 'user', id, label: user.email } });
     res.status(201).json({ user: adminUser(user) });
   } catch (e) {
-    if (e.code === '23505') throw conflict('An account with this email already exists');
+    if (e.code === '23505') throw conflict(e.constraint === 'users_access_code_idx' ? CODE_TAKEN : 'An account with this email already exists');
     throw e;
   }
 });
@@ -152,6 +157,31 @@ adminRouter.patch('/users/:id', requirePermission('users.manage'), async (req, r
     body.name !== undefined && body.name !== target.name ? 'renamed' : null,
   ].filter(Boolean);
   await logActivity({ user: req.user, action: `Updated account${what.length ? `: ${what.join(', ')}` : ''}`, req, target: { type: 'user', id: target.id, label: target.email }, details: body });
+  res.json({ user: adminUser(await loadUser('u.id = $1', [target.id])) });
+});
+
+/**
+ * Set or remove a user's signer-app access code ('' removes it). Admins can set their own too;
+ * everyone else asks an admin. Changing it ends the app sessions that user unlocked.
+ */
+adminRouter.put('/users/:id/access-code', requirePermission('users.manage'), async (req, res) => {
+  const target = await loadTarget(req);
+  if (target.id !== req.user.id) assertCanManage(req.user, target);
+  const { accessCode } = parse(z.object({ accessCode: accessCodeSchema }), req.body);
+  const hmac = accessCode ? codeHmac(accessCode) : null;
+  try {
+    await tx(async (c) => {
+      await c.query(
+        `UPDATE users SET access_code_hmac = $2::text,
+                access_code_set_at = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END WHERE id = $1`,
+        [target.id, hmac]);
+      await c.query('DELETE FROM signer_sessions WHERE unlocked_by = $1', [target.id]);
+    });
+  } catch (e) {
+    if (e.code === '23505') throw conflict(CODE_TAKEN);
+    throw e;
+  }
+  await logActivity({ user: req.user, action: hmac ? 'Set signer-app access code' : 'Removed signer-app access code', req, target: { type: 'user', id: target.id, label: target.email } });
   res.json({ user: adminUser(await loadUser('u.id = $1', [target.id])) });
 });
 

@@ -9,6 +9,8 @@ import { saveFile, readFile } from '../services/storage.js';
 import { decodePng } from '../services/images.js';
 import { loadRecipients, loadFields, publicField, finalizeIfComplete } from '../services/documents.js';
 import { contactForSigner, loadSavedValues, saveSignerValues, deleteFiles } from '../services/savedValues.js';
+import { findSignerSession, normalizeCnic } from './signerApp.js';
+import { EMPLOYEE_FIELD_TYPES, PRINT_FIELD_TYPES, employeeValue } from '../services/fieldTypes.js';
 
 // Public routes, authorised only by the random token in the signing link
 // (plus the optional access code set by the sender).
@@ -40,6 +42,36 @@ async function loadSigner(req, res, next) {
   }
   req.signer = signer;
   next();
+}
+
+/**
+ * When the signer uses the signer app, the audit trail records the employee and the staff member
+ * who unlocked the app. The app sends its session token; it must belong to this signer.
+ */
+async function signerAppDetails(req, s) {
+  const session = await findSignerSession(String(req.get('x-signer-app') || ''));
+  if (!session) return undefined;
+  const same = s.employee_id ? s.employee_id === session.id : !!(s.email && session.email && s.email.toLowerCase() === session.email.toLowerCase());
+  if (!same) return undefined;
+  return {
+    employee: { code: session.employee_code, name: session.full_name, cnic: session.cnic },
+    unlockedBy: { name: session.unlocked_by_name, email: session.unlocked_by_email },
+  };
+}
+
+/** The signer's employee record: the employee the agreement is for, else the employee with their email. */
+async function employeeForSigner(s) {
+  if (s.employee_id) return (await query('SELECT * FROM employees WHERE id = $1', [s.employee_id])).rows[0] || null;
+  if (s.email) return (await query('SELECT * FROM employees WHERE lower(email) = lower($1)', [s.email])).rows[0] || null;
+  return null;
+}
+
+/** Values for this signer's employee fields that come from their employee record ({ type: value }). */
+async function employeeValues(s, fields) {
+  const types = [...new Set(fields.map((f) => f.type).filter((t) => EMPLOYEE_FIELD_TYPES.includes(t)))];
+  if (!types.length) return {};
+  const e = await employeeForSigner(s);
+  return Object.fromEntries(types.map((t) => [t, employeeValue(t, e)]).filter(([, v]) => v));
 }
 
 const actor = (s) => `${s.name}${s.email ? ` <${s.email}>` : ''}`;
@@ -74,6 +106,8 @@ signRouter.get('/:token', codeLimiter, loadSigner, async (req, res) => {
     recipient: { id: s.id, name: s.name, email: s.email, status: s.status },
     signers: recipients.map((r) => ({ name: r.name, status: r.status, isYou: r.id === s.id })),
     fields: fields.map(publicField),
+    // Employee fields filled in from the signer's employee record; the signer can't change these.
+    employeeValues: await employeeValues(s, fields),
     canSign,
     waitingFor,
     // Details can be saved for signers with an email or a contact; thumbprints never are.
@@ -124,6 +158,7 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
   const body = parse(submitSchema, req.body);
 
   const fields = (await loadFields(s.document_id)).filter((f) => f.recipient_id === s.id);
+  const fromEmployee = await employeeValues(s, fields);
   const signDate = new Date().toISOString().slice(0, 10);
   const updates = [];
   for (const f of fields) {
@@ -135,6 +170,7 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
       case 'SIGNATURE':
       case 'INITIALS':
       case 'THUMBPRINT':
+      case 'FINGERPRINT':
         if (v.image) image = decodePng(v.image);
         if (v.meta) meta = v.meta;
         if (f.required && !image) throw badRequest(`Please complete the ${f.type.toLowerCase()} field`);
@@ -145,6 +181,24 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
       case 'CHECKBOX':
         text = v.text === 'true' ? 'true' : 'false';
         break;
+      case 'EMPLOYEE_ID':
+      case 'EMPLOYEE_CODE':
+      case 'EMPLOYEE_NAME':
+      case 'FATHER_NAME':
+      case 'CNIC':
+      case 'EMAIL': {
+        // From the employee record when there is one; otherwise typed by the signer.
+        text = fromEmployee[f.type] ?? ((v.text ?? '').trim() || null);
+        if (!fromEmployee[f.type] && text && f.type === 'CNIC') {
+          text = normalizeCnic(text);
+          if (!text) throw badRequest('Enter the CNIC as 13 digits, e.g. 12345-1234567-1');
+        }
+        if (!fromEmployee[f.type] && text && f.type === 'EMAIL' && !z.string().email().safeParse(text).success) {
+          throw badRequest('Enter a valid email address');
+        }
+        if (f.required && !text) throw badRequest(`Please fill in ${f.label || f.type.toLowerCase().replace('_', ' ')}`);
+        break;
+      }
       default: // NAME, TEXT
         // A value the sender filled in and locked is stamped as given, whatever the browser sends.
         text = f.locked && f.default_value ? f.default_value : (v.text ?? '').trim() || null;
@@ -156,7 +210,8 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
   const saved = [];
   for (const u of updates) saved.push({ ...u, file: u.image ? await saveFile('images', 'png', u.image) : null });
 
-  const thumbprints = saved.filter((u) => u.f.type === 'THUMBPRINT' && u.file).map((u) => u.meta ?? {});
+  const signerApp = await signerAppDetails(req, s);
+  const thumbprints = saved.filter((u) => PRINT_FIELD_TYPES.includes(u.f.type) && u.file).map((u) => ({ type: u.f.type, ...(u.meta ?? {}) }));
   const savedDetails = await tx(async (c) => {
     // Re-check status inside the transaction to avoid double submission.
     const lock = await c.query(
@@ -177,9 +232,10 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
         fields: saved.length,
         thumbprints,
         // How each signature/initials was produced: draw, type or saved (reused from the signer's saved copy)
-        signatureMethods: saved.filter((u) => u.file && u.f.type !== 'THUMBPRINT').map((u) => ({ type: u.f.type, method: u.meta?.method ?? 'draw' })),
+        signatureMethods: saved.filter((u) => u.file && !PRINT_FIELD_TYPES.includes(u.f.type)).map((u) => ({ type: u.f.type, method: u.meta?.method ?? 'draw' })),
         consent: true,
         savedDetails: body.saveDetails,
+        signerApp,
       },
     }, c);
     if (body.saveDetails === 'none') return null;
@@ -202,10 +258,11 @@ signRouter.post('/:token/decline', loadSigner, async (req, res) => {
   const s = req.signer;
   if (s.doc_status !== 'SENT' || !['PENDING', 'VIEWED'].includes(s.status)) throw conflict('This document can no longer be declined');
   const { reason } = parse(z.object({ reason: z.string().trim().max(500).optional() }), req.body ?? {});
+  const signerApp = await signerAppDetails(req, s);
   await tx(async (c) => {
     await c.query(`UPDATE recipients SET status = 'DECLINED', decline_reason = $2, signer_ip = $3 WHERE id = $1`, [s.id, reason || null, req.ip]);
     await c.query(`UPDATE documents SET status = 'DECLINED', updated_at = now() WHERE id = $1`, [s.document_id]);
-    await logEvent({ documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Signer declined', req, details: { reason } }, c);
+    await logEvent({ documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Signer declined', req, details: { reason, signerApp } }, c);
   });
   res.json({ ok: true });
 });

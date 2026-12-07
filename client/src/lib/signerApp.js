@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 
 /*
- * Signer app session (CNIC + access code). Kept apart from the staff session cookie: the app sends
+ * Signer app session (employee CNIC + a staff member's access code). Kept apart from the staff session cookie: the app sends
  * its token as a Bearer header. Shared tablets: the session also ends after IDLE_MINUTES without
  * a tap, so the next person never sees someone else's documents.
  */
@@ -19,8 +19,8 @@ export function getSession() {
   }
 }
 
-export function saveSession({ token, employee, expiresInHours }) {
-  localStorage.setItem(KEY, JSON.stringify({ token, employee, expiresAt: Date.now() + expiresInHours * 3600 * 1000 }));
+export function saveSession({ token, employee, unlockedBy, expiresInHours }) {
+  localStorage.setItem(KEY, JSON.stringify({ token, employee, unlockedBy, expiresAt: Date.now() + expiresInHours * 3600 * 1000 }));
 }
 
 export function clearSession() {

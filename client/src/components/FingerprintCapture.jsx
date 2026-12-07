@@ -9,7 +9,10 @@ const STORAGE_KEY = 'fp-driver';
  * or from an uploaded image when no scanner is available.
  * onDone({ image, meta }) receives a PNG data URL and capture details.
  */
-export default function FingerprintCapture({ onDone, onClose }) {
+export default function FingerprintCapture({ onDone, onClose, finger = false }) {
+  // Thumbprint and Fingerprint fields capture the same way; only the wording differs.
+  const print = finger ? 'fingerprint' : 'thumbprint';
+  const digit = finger ? 'finger' : 'thumb';
   const saved = localStorage.getItem(STORAGE_KEY);
   const [driverId, setDriverId] = useState(ENABLED_DRIVERS.includes(saved) ? saved : DEFAULT_DRIVER);
   const [busy, setBusy] = useState(false);
@@ -61,12 +64,12 @@ export default function FingerprintCapture({ onDone, onClose }) {
 
   return (
     <Modal
-      title="Add your thumbprint"
+      title={`Add your ${print}`}
       onClose={onClose}
       footer={(
         <>
           <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
-          <button type="button" className="btn primary" disabled={!result} onClick={() => onDone(result)}>Use this thumbprint</button>
+          <button type="button" className="btn primary" disabled={!result} onClick={() => onDone(result)}>Use this {print}</button>
         </>
       )}
     >
@@ -81,12 +84,12 @@ export default function FingerprintCapture({ onDone, onClose }) {
 
       <div className="fp-stage">
         <div className={`fp-preview ${busy ? 'scanning' : ''}`}>
-          {result ? <img src={result.image} alt="Captured thumbprint" /> : <FingerprintIcon />}
+          {result ? <img src={result.image} alt={`Captured ${print}`} /> : <FingerprintIcon />}
         </div>
         <div className="fp-info">
           {driverId === 'upload' ? (
             <>
-              <p>Upload a clear scan or photo of your thumbprint.</p>
+              <p>Upload a clear scan or photo of your {print}.</p>
               <div className="row gap wrap">
                 {/* On phones and tablets this opens the camera directly. */}
                 <label className="btn primary touch-only">
@@ -101,9 +104,9 @@ export default function FingerprintCapture({ onDone, onClose }) {
             </>
           ) : (
             <>
-              <p>{busy ? 'Place your thumb flat on the scanner…' : 'Click Scan, then place your thumb flat on the scanner.'}</p>
+              <p>{busy ? `Place your ${digit} flat on the scanner…` : `Click Scan, then place your ${digit} flat on the scanner.`}</p>
               <button type="button" className="btn" onClick={capture} disabled={busy}>
-                {busy ? 'Scanning…' : result ? 'Scan again' : 'Scan thumbprint'}
+                {busy ? 'Scanning…' : result ? 'Scan again' : `Scan ${print}`}
               </button>
             </>
           )}

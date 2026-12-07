@@ -5,6 +5,7 @@ import { SignPdf } from '@signpdf/signpdf';
 import { config } from '../config.js';
 import { getSigningCert } from './certificate.js';
 import { readFile } from './storage.js';
+import { IMAGE_FIELD_TYPES, PRINT_FIELD_TYPES } from './fieldTypes.js';
 
 /** Validate an uploaded PDF and return its page count. Throws if not a readable PDF. */
 export async function inspectPdf(buffer) {
@@ -48,7 +49,7 @@ function offset(r, dx, dy) {
 
 async function drawField(pdfDoc, page, font, field) {
   const r = placeRect(page, field);
-  if (['SIGNATURE', 'INITIALS', 'THUMBPRINT'].includes(field.type)) {
+  if (IMAGE_FIELD_TYPES.includes(field.type)) {
     if (!field.value_file) return;
     const img = await pdfDoc.embedPng(await readFile(field.value_file));
     const scale = Math.min(r.w / img.width, r.h / img.height);
@@ -128,7 +129,7 @@ async function appendCertificate(pdfDoc, { document, recipients, fields, events 
   for (const r of recipients) {
     const theirs = fields.filter((f) => f.recipient_id === r.id);
     const sig = theirs.find((f) => f.type === 'SIGNATURE' && f.value_file);
-    const thumb = theirs.find((f) => f.type === 'THUMBPRINT' && f.value_file);
+    const thumb = theirs.find((f) => PRINT_FIELD_TYPES.includes(f.type) && f.value_file);
     ensure(90);
     const startY = y;
     text(`${r.name}${r.email ? ` <${r.email}>` : ''}`, { size: 10, f: bold, maxW: 300 });
@@ -139,7 +140,7 @@ async function appendCertificate(pdfDoc, { document, recipients, fields, events 
     if (r.signer_user_agent) text(`Device: ${r.signer_user_agent}`, { size: 7, maxW: 300 });
     if (thumb?.value_meta) {
       const m = thumb.value_meta;
-      text(`Thumbprint: ${[m.device, m.quality != null ? `quality ${m.quality}` : null].filter(Boolean).join(', ')}`, { size: 8, maxW: 300 });
+      text(`${thumb.type === 'FINGERPRINT' ? 'Fingerprint' : 'Thumbprint'}: ${[m.device, m.quality != null ? `quality ${m.quality}` : null].filter(Boolean).join(', ')}`, { size: 8, maxW: 300 });
     }
     let imgX = M + 320;
     for (const f of [sig, thumb].filter(Boolean)) {
@@ -158,6 +159,8 @@ async function appendCertificate(pdfDoc, { document, recipients, fields, events 
   for (const e of events) {
     const when = new Date(e.created_at).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
     text(`${when}  |  ${e.action}  |  ${e.actor}${e.ip ? `  |  IP ${e.ip}` : ''}`, { size: 8 });
+    const app = e.details?.signerApp;
+    if (app) text(`      In the signer app, unlocked by ${app.unlockedBy?.name ?? 'unknown'}${app.unlockedBy?.email ? ` <${app.unlockedBy.email}>` : ''}${app.employee ? `; employee ${app.employee.code}, CNIC ${app.employee.cnic}` : ''}`, { size: 7, color: rgb(0.35, 0.35, 0.35) });
   }
   y -= 4;
   text(`Audit chain head: ${events.at(-1)?.hash ?? 'n/a'}`, { size: 7, color: rgb(0.4, 0.4, 0.4) });
