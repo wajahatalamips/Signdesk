@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
+import { employeeSigner } from '../services/employeeSigners.js';
 import { query, tx } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
 import {
@@ -337,6 +338,7 @@ const signerSchema = z.object({
   contactId: z.string().uuid().optional().nullable(),
   saveToContacts: z.boolean().optional(),
   accessCode: z.string().max(64).optional().or(z.literal('')),
+  employeeId: z.string().uuid().optional().nullable(),   // an employee: signs only in the Signer app
 });
 const signersSchema = z.array(signerSchema).min(1).max(20);
 
@@ -370,13 +372,16 @@ async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title
 
   const recipientByRole = new Map();
   for (const [i, { role, signer }] of pairs.entries()) {
-    const contactId = await resolveContact(c, user.id, signer);
+    // An employee signer: name from the employee record, no email or access code, signs only in the Signer app.
+    const emp = signer.employeeId ? await employeeSigner(c, signer.employeeId) : null;
+    if (emp) Object.assign(signer, { name: emp.full_name, email: null, accessCode: '' });
+    const contactId = emp ? null : await resolveContact(c, user.id, signer);
     const codeHash = signer.accessCode ? await bcrypt.hash(signer.accessCode, 10) : null;
     const token = send ? crypto.randomBytes(32).toString('base64url') : null;
     const r = await c.query(
-      `INSERT INTO recipients (document_id, name, email, sort_order, color, access_code_hash, contact_id, role_name, token)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id, name, token`,
-      [doc.id, signer.name, signer.email || null, i + 1, role.color, codeHash, contactId, role.name, token]);
+      `INSERT INTO recipients (document_id, name, email, sort_order, color, access_code_hash, contact_id, role_name, token, employee_id, signer_app_only)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, name, token, signer_app_only`,
+      [doc.id, signer.name, signer.email || null, i + 1, role.color, codeHash, contactId, role.name, token, emp?.id ?? null, !!emp]);
     recipientByRole.set(role.id, r.rows[0]);
   }
   for (const f of fields) {
@@ -399,7 +404,8 @@ async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title
     status: send ? 'SENT' : 'DRAFT',
     signers: pairs.map(({ role, signer }) => ({
       role: role.name, name: signer.name, email: signer.email || null,
-      link: signingLink(recipientByRole.get(role.id).token),
+      signerAppOnly: recipientByRole.get(role.id).signer_app_only,
+      link: recipientByRole.get(role.id).signer_app_only ? null : signingLink(recipientByRole.get(role.id).token),
     })),
   };
 }

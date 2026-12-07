@@ -45,13 +45,21 @@ export const publicEmployee = (e, documents = []) => ({
   documents,
 });
 
-/** Agreements linked to the given employees, newest first, grouped by employee. */
+/**
+ * Documents for the given employees, newest first, grouped by employee: agreements uploaded for them,
+ * and documents where they were picked as a signer.
+ */
 async function documentsFor(ids) {
   if (!ids.length) return new Map();
   const { rows } = await query(
-    `SELECT id, employee_id, title, status, created_at, completed_at
-       FROM documents WHERE employee_id = ANY($1::uuid[])
-      ORDER BY COALESCE(completed_at, created_at) DESC`, [ids]);
+    `SELECT DISTINCT ON (x.employee_id, d.id) d.id, x.employee_id, d.title, d.status, d.created_at, d.completed_at
+       FROM documents d
+       JOIN (SELECT id AS document_id, employee_id FROM documents WHERE employee_id = ANY($1::uuid[])
+             UNION SELECT document_id, employee_id FROM recipients WHERE employee_id = ANY($1::uuid[])) x
+         ON x.document_id = d.id
+      WHERE d.status <> 'DRAFT' OR d.employee_id = x.employee_id
+      ORDER BY x.employee_id, d.id`, [ids]);
+  rows.sort((p, q) => new Date(q.completed_at || q.created_at) - new Date(p.completed_at || p.created_at));
   const by = new Map();
   for (const d of rows) {
     if (!by.has(d.employee_id)) by.set(d.employee_id, []);

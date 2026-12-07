@@ -1,33 +1,54 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { useAuth } from '../auth.jsx';
+import { searchEmployees, employeeLabel, EMPLOYEE_LOOKUP_PERMISSIONS } from '../lib/employees.js';
 
 /**
- * Name + email for one signer, with search in the user's contacts.
- * value: { name, email, contactId, saveToContacts, accessCode }
+ * Name + email for one signer, with search in the user's contacts and the employee list.
+ * value: { name, email, contactId, saveToContacts, accessCode, employeeId, employeeCode }
+ * An employee picked here signs only in the SignDesk Signer app (no email, link or access code).
  */
 export default function SignerInput({ value, onChange, showAccessCode = true }) {
   const { can } = useAuth();
   const contacts = can('contacts.manage');
-  const [matches, setMatches] = useState([]);
+  const employees = EMPLOYEE_LOOKUP_PERMISSIONS.some((k) => can(k));
+  const [matches, setMatches] = useState([]);           // [{ contact }] and [{ employee }]
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
-  const term = value.contactId || !contacts ? '' : (value.name || value.email || '').trim();
+  const term = value.contactId || value.employeeId || (!contacts && !employees) ? '' : (value.name || value.email || '').trim();
 
   useEffect(() => {
     if (!term) { setMatches([]); return; }
     let cancelled = false;
-    const t = setTimeout(() => {
-      api(`/contacts?q=${encodeURIComponent(term)}&limit=8`)
-        .then((d) => { if (!cancelled) { setMatches(d.contacts); setHi(0); } })
-        .catch(() => {});
+    const t = setTimeout(async () => {
+      const [cs, es] = await Promise.all([
+        contacts ? api(`/contacts?q=${encodeURIComponent(term)}&limit=8`).then((d) => d.contacts).catch(() => []) : [],
+        employees && !value.email?.trim() ? searchEmployees(term).catch(() => []) : [],
+      ]);
+      if (!cancelled) { setMatches([...es.map((employee) => ({ employee })), ...cs.map((contact) => ({ contact }))]); setHi(0); }
     }, 150);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [term]);
+  }, [term]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Typing in name/email unlinks a picked contact.
   const edit = (patch) => onChange({ ...value, ...patch, contactId: null });
-  const pick = (c) => { onChange({ ...value, name: c.name, email: c.email, contactId: c.id }); setOpen(false); };
+  const pick = (m) => {
+    if (m.employee) onChange({ ...value, name: m.employee.fullName, email: '', contactId: null, accessCode: '', employeeId: m.employee.id, employeeCode: m.employee.employeeCode });
+    else onChange({ ...value, name: m.contact.name, email: m.contact.email, contactId: m.contact.id, employeeId: null, employeeCode: null });
+    setOpen(false);
+  };
+
+  if (value.employeeId) {
+    return (
+      <div className="signer-input">
+        <p className="small employee-signer">
+          <b>{value.name}</b>{value.employeeCode ? ` · ${value.employeeCode}` : ''} <span className="muted">🪪 Employee</span><br />
+          <span className="muted">Signs only in the SignDesk Signer app, after a staff member unlocks it with their CNIC. There is no signing link.</span>
+        </p>
+        <button type="button" className="btn small ghost" onClick={() => onChange({ ...value, name: '', email: '', employeeId: null, employeeCode: null })}>Choose someone else</button>
+      </div>
+    );
+  }
   const onKey = (e) => {
     if (!open || !matches.length) return;
     if (e.key === 'ArrowDown') { e.preventDefault(); setHi((h) => (h + 1) % matches.length); }
@@ -39,14 +60,16 @@ export default function SignerInput({ value, onChange, showAccessCode = true }) 
   return (
     <div className="signer-input" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}>
       <div className="combo">
-        <input className="input" placeholder={contacts ? 'Name, or search contacts' : 'Name'} value={value.name} maxLength={120}
+        <input className="input" placeholder={contacts && employees ? 'Name, or search contacts and employees' : contacts ? 'Name, or search contacts' : employees ? 'Name, or search employees' : 'Name'} value={value.name} maxLength={120}
           onChange={(e) => { edit({ name: e.target.value }); setOpen(true); }} onFocus={() => setOpen(true)} onKeyDown={onKey} />
         {open && matches.length > 0 && (
           <ul className="combo-list" role="listbox">
-            {matches.map((c, i) => (
-              <li key={c.id} role="option" aria-selected={i === hi}>
-                <button type="button" className={i === hi ? 'hi' : ''} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(c)}>
-                  <b>{c.name}</b> <span className="muted small">{c.email}{c.company ? ` · ${c.company}` : ''}</span>
+            {matches.map((m, i) => (
+              <li key={m.employee ? `e${m.employee.id}` : m.contact.id} role="option" aria-selected={i === hi}>
+                <button type="button" className={i === hi ? 'hi' : ''} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(m)}>
+                  {m.employee
+                    ? <><b>{m.employee.fullName}</b> <span className="muted small">🪪 Employee · {employeeLabel(m.employee)}</span></>
+                    : <><b>{m.contact.name}</b> <span className="muted small">{m.contact.email}{m.contact.company ? ` · ${m.contact.company}` : ''}</span></>}
                 </button>
               </li>
             ))}
@@ -69,10 +92,10 @@ export default function SignerInput({ value, onChange, showAccessCode = true }) 
   );
 }
 
-export const emptySigner = () => ({ name: '', email: '', contactId: null, saveToContacts: true, accessCode: '' });
+export const emptySigner = () => ({ name: '', email: '', contactId: null, saveToContacts: true, accessCode: '', employeeId: null, employeeCode: null });
 
 /** Shape a SignerInput value for the API. */
-export const signerPayload = (roleId, v) => ({
+export const signerPayload = (roleId, v) => (v.employeeId ? { roleId, name: v.name.trim(), employeeId: v.employeeId } : {
   roleId,
   name: v.name.trim(),
   email: v.email.trim() || null,

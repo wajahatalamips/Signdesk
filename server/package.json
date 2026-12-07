@@ -9,7 +9,7 @@
     "start": "node src/index.js",
     "db:dev": "node scripts/dev-db.js",
     "db:migrate": "node scripts/migrate.js",
-    "test": "node --import ./test/setup.js --test --test-concurrency=1 test/e2e.test.js test/biometric.test.js",
+    "test": "node --import ./test/setup.js --test --test-concurrency=1 test/e2e.test.js test/biometric.test.js test/employeeSigners.test.js",
     "db:rollback": "node scripts/migrate-down.js"
   },
   "dependencies": {

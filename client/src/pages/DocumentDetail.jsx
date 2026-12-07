@@ -160,6 +160,10 @@ export default function DocumentDetail() {
                   {r.signedAt && <div className="muted small">Signed {new Date(r.signedAt).toLocaleString()}</div>}
                   {r.declineReason && <div className="alert warn small">Declined: {r.declineReason}</div>}
                   {r.hasAccessCode && <div className="muted small">🔒 Access code required</div>}
+                  {r.employee && <div className="muted small">🪪 Employee{r.employee.code ? ` ${r.employee.code}` : ''}</div>}
+                  {r.signerAppOnly && doc.status === 'SENT' && ['PENDING', 'VIEWED'].includes(r.status) && (
+                    <div className="muted small">Signs in the SignDesk Signer app: a staff member unlocks the app with the employee's CNIC and their own access code. There is no link to share.</div>
+                  )}
                   {r.link && doc.status === 'SENT' && ['PENDING', 'VIEWED'].includes(r.status) && (
                     <div className="link-box">
                       <input className="input" readOnly value={r.link} onFocus={(e) => e.target.select()} />

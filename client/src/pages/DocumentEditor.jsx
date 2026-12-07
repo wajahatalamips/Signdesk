@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../auth.jsx';
+import { searchEmployees, employeeLabel, EMPLOYEE_LOOKUP_PERMISSIONS } from '../lib/employees.js';
 import { api, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
@@ -23,7 +24,8 @@ export default function DocumentEditor({ mode = 'document' }) {
   const base = isTpl ? '/templates' : '/documents';
   const { id } = useParams();
   const nav = useNavigate();
-  const { user } = useAuth();
+  const { user, can } = useAuth();
+  const canPickEmployees = EMPLOYEE_LOOKUP_PERMISSIONS.some((k) => can(k));
   const [params] = useSearchParams();
   const selfSign = params.get('self') === '1';
   const [doc, setDoc] = useState(null);
@@ -70,7 +72,10 @@ export default function DocumentEditor({ mode = 'document' }) {
     setTitle(d.document.title);
     setSigningOrder(d.document.signingOrder);
     setTypeId(d.document.typeId);
-    setRecipients(d.recipients.map((r) => ({ key: r.id, name: r.name, email: r.email || '', color: r.color, hasAccessCode: r.hasAccessCode, contactId: r.contactId })));
+    setRecipients(d.recipients.map((r) => ({
+      key: r.id, name: r.name, email: r.email || '', color: r.color, hasAccessCode: r.hasAccessCode, contactId: r.contactId,
+      employeeId: r.employee?.id ?? null, employeeCode: r.employee?.code ?? null, signerAppOnly: !!r.signerAppOnly,
+    })));
     setFields(d.fields.map((f) => ({ ...f, key: f.id, recipientKey: f.recipientId })));
     setActiveRecipient((cur) => cur && d.recipients.some((r) => r.id === cur) ? cur : d.recipients[0]?.id ?? null);
     setDirty(false);
@@ -264,7 +269,8 @@ export default function DocumentEditor({ mode = 'document' }) {
         recipients: recipients.map((r) => ({
           key: r.key, name: r.name.trim(), email: r.email.trim() || null, color: r.color,
           contactId: r.contactId || null, saveToContacts: !!r.saveToContacts,
-          ...(r.accessCode !== undefined ? { accessCode: r.accessCode } : {}),
+          employeeId: r.employeeId || null,
+          ...(r.accessCode !== undefined && !r.signerAppOnly ? { accessCode: r.accessCode } : {}),
         })),
         fields: fields.map((f) => ({
           recipientKey: f.recipientKey, type: f.type, page: f.page,
@@ -410,6 +416,8 @@ export default function DocumentEditor({ mode = 'document' }) {
               onAdd={addRecipient}
               disabled={recipients.length >= 20}
               exclude={recipients.map((r) => r.email.toLowerCase()).filter(Boolean)}
+              employees={canPickEmployees}
+              excludeEmployees={recipients.map((r) => r.employeeId).filter(Boolean)}
             />
           )}
           {!isTpl && user && !recipients.some((r) => r.email.toLowerCase() === user.email.toLowerCase()) && (
@@ -549,7 +557,7 @@ export default function DocumentEditor({ mode = 'document' }) {
           <p>Each signer gets a private link you can copy and share however you like. After this, fields can no longer be changed.</p>
           <ul>
             {recipients.map((r, i) => (
-              <li key={r.key}>{signingOrder ? `${i + 1}. ` : ''}{r.name} — {fields.filter((f) => f.recipientKey === r.key).length} field(s){r.hasAccessCode || r.accessCode ? ', access code set' : ''}</li>
+              <li key={r.key}>{signingOrder ? `${i + 1}. ` : ''}{r.name} — {fields.filter((f) => f.recipientKey === r.key).length} field(s){r.signerAppOnly ? ', signs in the Signer app' : r.hasAccessCode || r.accessCode ? ', access code set' : ''}</li>
             ))}
           </ul>
         </Modal>
@@ -566,13 +574,23 @@ function RecipientRow({ r, index, count, showOrder, roleMode, active, fieldCount
         <span className="dot" />
         <span className="recipient-name">{showOrder && <b>{index + 1}. </b>}{r.name || '(unnamed)'}</span>
         {r.contactId && <span className="contact-tag" title="From your contacts">👤</span>}
+        {r.employeeId && <span className="contact-tag" title={r.signerAppOnly ? 'Employee: signs in the SignDesk Signer app' : 'Employee'}>🪪</span>}
         <span className="muted small">{fieldCount} field{fieldCount === 1 ? '' : 's'}</span>
       </button>
       <button type="button" className="icon-btn" onClick={() => setOpen(!open)} aria-label={roleMode ? 'Edit role' : 'Edit signer'}>{open ? '▴' : '▾'}</button>
       {open && (
         <div className="recipient-edit">
-          <input className="input" value={r.name} placeholder={roleMode ? 'Role name' : 'Name'} maxLength={roleMode ? 80 : 120} onChange={(e) => onChange({ name: e.target.value })} />
-          {!roleMode && <>
+          {r.employeeId ? (
+            <p className="small employee-signer">
+              <b>{r.name}</b>{r.employeeCode ? ` · ${r.employeeCode}` : ''}<br />
+              <span className="muted">{r.signerAppOnly
+                ? 'Employee. Signs only in the SignDesk Signer app, after a staff member unlocks it with their CNIC. There is no signing link.'
+                : 'Employee this agreement is for.'}</span>
+            </p>
+          ) : (
+            <input className="input" value={r.name} placeholder={roleMode ? 'Role name' : 'Name'} maxLength={roleMode ? 80 : 120} onChange={(e) => onChange({ name: e.target.value })} />
+          )}
+          {!roleMode && !r.signerAppOnly && <>
           <input className="input" value={r.email} placeholder="Email (optional)" type="email" onChange={(e) => onChange({ email: e.target.value })} />
           <input
             className="input"
@@ -586,7 +604,7 @@ function RecipientRow({ r, index, count, showOrder, roleMode, active, fieldCount
           <div className="row gap">
             {showOrder && <button type="button" className="btn small" disabled={index === 0} onClick={() => onMove(-1)}>↑</button>}
             {showOrder && <button type="button" className="btn small" disabled={index === count - 1} onClick={() => onMove(1)}>↓</button>}
-            {!roleMode && r.hasAccessCode && r.accessCode === undefined && <button type="button" className="btn small" onClick={() => onChange({ accessCode: '' })}>Remove code</button>}
+            {!roleMode && !r.signerAppOnly && r.hasAccessCode && r.accessCode === undefined && <button type="button" className="btn small" onClick={() => onChange({ accessCode: '' })}>Remove code</button>}
             <div className="spacer" />
             <button type="button" className="btn small danger" onClick={onRemove}>Remove</button>
           </div>
@@ -614,11 +632,11 @@ function AddRole({ onAdd, disabled, taken }) {
   );
 }
 
-function AddRecipient({ onAdd, disabled, exclude }) {
+function AddRecipient({ onAdd, disabled, exclude, employees = false, excludeEmployees = [] }) {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [save, setSave] = useState(true);
-  const [matches, setMatches] = useState([]);
+  const [matches, setMatches] = useState([]);           // [{ contact }] and [{ employee }]
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
   const term = (name || email).trim();
@@ -626,16 +644,27 @@ function AddRecipient({ onAdd, disabled, exclude }) {
   useEffect(() => {
     if (term.length < 1) { setMatches([]); return; }
     let cancelled = false;
-    const t = setTimeout(() => {
-      api(`/contacts?q=${encodeURIComponent(term)}&limit=8`)
-        .then((d) => { if (!cancelled) { setMatches(d.contacts.filter((c) => !exclude.includes(c.email.toLowerCase()))); setHi(0); } })
-        .catch(() => {});
+    const t = setTimeout(async () => {
+      const [contacts, emps] = await Promise.all([
+        api(`/contacts?q=${encodeURIComponent(term)}&limit=8`).then((d) => d.contacts).catch(() => []),
+        employees && !email.trim() ? searchEmployees(term).catch(() => []) : [],
+      ]);
+      if (cancelled) return;
+      setMatches([
+        ...emps.filter((e) => !excludeEmployees.includes(e.id)).map((employee) => ({ employee })),
+        ...contacts.filter((c) => !exclude.includes(c.email.toLowerCase())).map((contact) => ({ contact })),
+      ]);
+      setHi(0);
     }, 150);
     return () => { cancelled = true; clearTimeout(t); };
   }, [term]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reset = () => { setName(''); setEmail(''); setMatches([]); setOpen(false); };
-  const pick = (c) => { onAdd(c.name, c.email, { contactId: c.id }); reset(); };
+  const pick = (m) => {
+    if (m.employee) onAdd(m.employee.fullName, '', { employeeId: m.employee.id, employeeCode: m.employee.employeeCode, signerAppOnly: true });
+    else onAdd(m.contact.name, m.contact.email, { contactId: m.contact.id });
+    reset();
+  };
   const submit = (e) => {
     e.preventDefault();
     if (!name.trim()) return;
@@ -654,14 +683,16 @@ function AddRecipient({ onAdd, disabled, exclude }) {
   return (
     <form className="add-recipient" onSubmit={submit} onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}>
       <div className="combo">
-        <input className="input" placeholder="Signer name, or search contacts" value={name} maxLength={120}
+        <input className="input" placeholder={employees ? 'Signer name, or search contacts and employees' : 'Signer name, or search contacts'} value={name} maxLength={120}
           onChange={(e) => { setName(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)} onKeyDown={onKey} />
         {open && matches.length > 0 && (
           <ul className="combo-list" role="listbox">
-            {matches.map((c, i) => (
-              <li key={c.id} role="option" aria-selected={i === hi}>
-                <button type="button" className={i === hi ? 'hi' : ''} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(c)}>
-                  <b>{c.name}</b> <span className="muted small">{c.email}{c.company ? ` · ${c.company}` : ''}</span>
+            {matches.map((m, i) => (
+              <li key={m.employee ? `e${m.employee.id}` : m.contact.id} role="option" aria-selected={i === hi}>
+                <button type="button" className={i === hi ? 'hi' : ''} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(m)}>
+                  {m.employee
+                    ? <><b>{m.employee.fullName}</b> <span className="muted small">🪪 Employee · {employeeLabel(m.employee)}</span></>
+                    : <><b>{m.contact.name}</b> <span className="muted small">{m.contact.email}{m.contact.company ? ` · ${m.contact.company}` : ''}</span></>}
                 </button>
               </li>
             ))}

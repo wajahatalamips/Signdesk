@@ -22,6 +22,7 @@ import { signerAppRouter } from './routes/signerApp.js';
 import { biometricRouter } from './routes/biometric.js';
 import { purgeBiometric } from './services/biometric.js';
 import { ensureSuperAdmin } from './auth.js';
+import { employeeLookupRouter } from './routes/employeeLookup.js';
 
 export function createApp() {
   const app = express();
@@ -80,6 +81,7 @@ export function createApp() {
   app.use('/api/contacts', contactsRouter);
   app.use('/api/templates', templatesRouter);
   app.use('/api/employees', employeesRouter);
+  app.use('/api/employee-lookup', employeeLookupRouter);
   app.use('/api/document-types', documentTypesRouter);
   app.use('/api/signer-app', signerAppRouter);
   app.use('/api/biometric', biometricRouter);

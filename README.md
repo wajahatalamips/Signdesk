@@ -162,7 +162,12 @@ Employees sign on an Android phone or tablet with the **SignDesk Signer** app (`
 - **Sessions** last up to 2 hours, and the app signs out after 5 minutes without a tap. A session also ends when the
   staff member who unlocked it gets a new code, is disabled or deleted, or loses the permission.
 - **Which documents appear:** sent documents where the employee is a signer: agreements uploaded from the Employees
-  page, and any document whose signer email matches the employee's email. With signing order, a document shows
+  page, documents where the employee was picked as a signer, and any document whose signer email matches the
+  employee's email.
+- **Employees as signers:** in the document editor (**Add signer**) and when using a template, search by name,
+  employee code or CNIC to pick an employee. They need no email. They sign **only in the Signer app**: there is no
+  signing link to share, and the link doesn't open outside an app session unlocked for that employee. Agreements
+  uploaded from the Employees page work as before. With signing order, a document shows
   "Waiting for … to sign first" until it's their turn. Signed documents are listed under **Signed**.
 - **Thumbprints in the app:** a ZKTeco USB scanner on the tablet (once ZKTeco's SDK is added to the build), or a
   photo of the thumb taken with the camera. In a phone's browser, thumbprints default to photo/upload. A tablet paired
