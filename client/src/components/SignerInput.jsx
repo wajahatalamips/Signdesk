@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { useAuth } from '../auth.jsx';
-import { searchEmployees, employeeLabel, EMPLOYEE_LOOKUP_PERMISSIONS } from '../lib/employees.js';
+import { searchEmployees, employeeLabel, employeeNote, EMPLOYEE_LOOKUP_PERMISSIONS } from '../lib/employees.js';
 
 /**
  * Name + email for one signer, with search in the user's contacts and the employee list.
@@ -13,22 +13,29 @@ export default function SignerInput({ value, onChange, showAccessCode = true }) 
   const contacts = can('contacts.manage');
   const employees = EMPLOYEE_LOOKUP_PERMISSIONS.some((k) => can(k));
   const [matches, setMatches] = useState([]);           // [{ contact }] and [{ employee }]
+  const [note, setNote] = useState(null);               // what the employee search found, e.g. "No employee matches …"
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
-  const term = value.contactId || value.employeeId || (!contacts && !employees) ? '' : (value.name || value.email || '').trim();
+  const picked = !!(value.contactId || value.employeeId);
+  const term = picked ? '' : (value.name || value.email || '').trim();
+  // Employees are listed as soon as the box is focused, before anything is typed.
+  const searchEmps = employees && !picked && !value.email?.trim();
 
   useEffect(() => {
-    if (!term) { setMatches([]); return; }
+    if (!open || (!searchEmps && !(contacts && term))) { setMatches([]); setNote(null); return; }
     let cancelled = false;
     const t = setTimeout(async () => {
       const [cs, es] = await Promise.all([
-        contacts ? api(`/contacts?q=${encodeURIComponent(term)}&limit=8`).then((d) => d.contacts).catch(() => []) : [],
-        employees && !value.email?.trim() ? searchEmployees(term).catch(() => []) : [],
+        contacts && term ? api(`/contacts?q=${encodeURIComponent(term)}&limit=8`).then((d) => d.contacts).catch(() => []) : [],
+        searchEmps ? searchEmployees(term).catch(() => null) : null,
       ]);
-      if (!cancelled) { setMatches([...es.map((employee) => ({ employee })), ...cs.map((contact) => ({ contact }))]); setHi(0); }
-    }, 150);
+      if (cancelled) return;
+      setMatches([...(es?.employees || []).map((employee) => ({ employee })), ...cs.map((contact) => ({ contact }))]);
+      setNote(es ? employeeNote({ term, total: es.total, shown: es.employees.length }) : null);
+      setHi(0);
+    }, term ? 150 : 0);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [term]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [term, open, searchEmps]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Typing in name/email unlinks a picked contact.
   const edit = (patch) => onChange({ ...value, ...patch, contactId: null });
@@ -62,8 +69,9 @@ export default function SignerInput({ value, onChange, showAccessCode = true }) 
       <div className="combo">
         <input className="input" placeholder={contacts && employees ? 'Name, or search contacts and employees' : contacts ? 'Name, or search contacts' : employees ? 'Name, or search employees' : 'Name'} value={value.name} maxLength={120}
           onChange={(e) => { edit({ name: e.target.value }); setOpen(true); }} onFocus={() => setOpen(true)} onKeyDown={onKey} />
-        {open && matches.length > 0 && (
+        {open && (matches.length > 0 || note) && (
           <ul className="combo-list" role="listbox">
+            {note && <li className="combo-note" role="presentation">{note}</li>}
             {matches.map((m, i) => (
               <li key={m.employee ? `e${m.employee.id}` : m.contact.id} role="option" aria-selected={i === hi}>
                 <button type="button" className={i === hi ? 'hi' : ''} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(m)}>

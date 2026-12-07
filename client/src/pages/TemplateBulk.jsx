@@ -2,11 +2,16 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api.js';
 import SignerInput, { emptySigner, signerPayload } from '../components/SignerInput.jsx';
+import Modal from '../components/Modal.jsx';
+import { useAuth } from '../auth.jsx';
 import { parseCsv } from '../lib/csv.js';
+import { searchEmployees, employeeLabel, employeeNote, EMPLOYEE_LOOKUP_PERMISSIONS } from '../lib/employees.js';
 
 const MAX_ROWS = 200;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const blankCell = () => ({ name: '', email: '', accessCode: '' });
+const blankCell = () => ({ name: '', email: '', accessCode: '', employeeId: null, employeeCode: null });
+// A cell for an employee: no email or access code; they sign only in the SignDesk Signer app.
+const employeeCell = (e) => ({ name: e.fullName, email: '', accessCode: '', employeeId: e.id, employeeCode: e.employeeCode });
 
 // Cells starting with = + - @ are run as formulas by Excel; prefix them so they stay text.
 const csvCell = (v) => {
@@ -26,6 +31,9 @@ const download = (name, text) => {
 /** One template, many rows of people: creates one separate document (with its own links) per row. */
 export default function TemplateBulk() {
   const { id } = useParams();
+  const { can } = useAuth();
+  const canPickEmployees = EMPLOYEE_LOOKUP_PERMISSIONS.some((k) => can(k));
+  const [picking, setPicking] = useState(false);   // the "Add employees" dialog
   const [tpl, setTpl] = useState(null);
   const [fixed, setFixed] = useState({});       // roleId -> SignerInput value, for "same person on every row"
   const [rows, setRows] = useState([]);         // [{ [roleId]: {name,email,accessCode} }]
@@ -70,6 +78,17 @@ export default function TemplateBulk() {
   const fixedMissing = roles.filter((r) => fixed[r.id] && !fixed[r.id].name.trim());
   const emptyRoles = roles.filter((r) => !tpl.fields.some((f) => f.roleId === r.id));
   const canSend = filledRows.length > 0 && filledRows.length <= MAX_ROWS && !rowProblems.some(Boolean) && !fixedMissing.length && !emptyRoles.length;
+
+  // Rows already filled in stay; the empty ones are replaced by one row per picked employee.
+  const addEmployees = (roleId, list) => {
+    setRows((rs) => {
+      const keep = rs.filter((row) => varying.some((r) => row[r.id].name.trim() || row[r.id].email.trim()));
+      const added = list.map((e) => ({ ...newRow(), [roleId]: employeeCell(e) }));
+      return [...keep, ...added].slice(0, MAX_ROWS);
+    });
+    setNotice(`Added ${list.length} employee${list.length === 1 ? '' : 's'}: one document each, signed in the SignDesk Signer app.`);
+    setPicking(false);
+  };
 
   const header = () => varying.flatMap((r) => [`${r.name} name`, `${r.name} email`, ...(codes ? [`${r.name} access code`] : [])]);
 
@@ -184,6 +203,7 @@ export default function TemplateBulk() {
           <p className="muted">One row = one separate document with its own signing links. Up to {MAX_ROWS} rows at a time.</p>
         </div>
         <div className="row gap wrap">
+          {canPickEmployees && <button type="button" className="btn primary" onClick={() => setPicking(true)}>🪪 Add employees</button>}
           <button type="button" className="btn" onClick={() => download('bulk-send-sample.csv', toCsv([header(), header().map(() => '')]))}>Sample CSV</button>
           <button type="button" className="btn" onClick={() => fileRef.current?.click()}>Import CSV</button>
           <input ref={fileRef} type="file" accept=".csv,text/csv" hidden onChange={(e) => importCsv(e.target.files?.[0])} />
@@ -232,7 +252,7 @@ export default function TemplateBulk() {
               <tr key={i} className={rowProblems[i] ? 'row-problem' : ''}>
                 <td className="muted">{i + 1}</td>
                 {varying.map((r) => (
-                  <RoleCells key={r.id} cell={row[r.id]} codes={codes} onChange={(p) => setCell(i, r.id, p)} />
+                  <RoleCells key={r.id} cell={row[r.id]} codes={codes} onChange={(p) => setCell(i, r.id, p)} onClear={varying.length > 1 ? () => setCell(i, r.id, blankCell()) : null} />
                 ))}
                 <td className="nowrap">
                   {rowProblems[i] && <span className="warn-text small">{rowProblems[i]} </span>}
@@ -243,6 +263,11 @@ export default function TemplateBulk() {
           </tbody>
         </table>
       </div>
+
+      {picking && (
+        <EmployeePicker roles={varying} rows={rows} room={MAX_ROWS - filledRows.length}
+          onAdd={addEmployees} onClose={() => setPicking(false)} />
+      )}
 
       <div className="row gap bulk-actions">
         <button type="button" className="btn" onClick={() => setRows((rs) => [...rs, newRow()])} disabled={rows.length >= MAX_ROWS}>+ Add row</button>
@@ -256,7 +281,17 @@ export default function TemplateBulk() {
   );
 }
 
-function RoleCells({ cell, codes, onChange }) {
+function RoleCells({ cell, codes, onChange, onClear }) {
+  if (cell.employeeId) {
+    return (
+      <td colSpan={codes ? 3 : 2}>
+        <div className="bulk-employee">
+          <span><b>{cell.name}</b> <span className="muted small">🪪 Employee{cell.employeeCode ? ` · ${cell.employeeCode}` : ''} · signs in the Signer app</span></span>
+          {onClear && <button type="button" className="icon-btn" aria-label={`Clear ${cell.name}`} onClick={onClear}>×</button>}
+        </div>
+      </td>
+    );
+  }
   return (
     <>
       <td><input className="input" placeholder="Name" value={cell.name} maxLength={120} onChange={(e) => onChange({ name: e.target.value })} /></td>
@@ -273,5 +308,81 @@ function CopyButton({ text }) {
       await navigator.clipboard.writeText(text).catch(() => {});
       setDone(true); setTimeout(() => setDone(false), 1500);
     }}>{done ? 'Copied' : 'Copy'}</button>
+  );
+}
+
+/**
+ * Pick many employees at once: each one becomes a row (one document each).
+ * Search by name, employee code or CNIC; ticks are kept while the search changes.
+ */
+function EmployeePicker({ roles, rows, room, onAdd, onClose }) {
+  const [roleId, setRoleId] = useState(roles[0]?.id);
+  const [q, setQ] = useState('');
+  const [found, setFound] = useState(null);           // { employees, total } for the current search
+  const [error, setError] = useState('');
+  const [chosen, setChosen] = useState(() => new Map()); // id -> employee, in the order ticked
+
+  useEffect(() => {
+    let cancelled = false;
+    const t = setTimeout(() => {
+      searchEmployees(q, 50)
+        .then((d) => { if (!cancelled) { setFound(d); setError(''); } })
+        .catch((e) => { if (!cancelled) setError(e.message); });
+    }, q ? 200 : 0);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [q]);
+
+  // Employees already on a row for this role can't be added twice.
+  const already = new Set(rows.map((row) => row[roleId]?.employeeId).filter(Boolean));
+  const shown = found?.employees || [];
+  const selectable = shown.filter((e) => !already.has(e.id));
+  const allShownChosen = selectable.length > 0 && selectable.every((e) => chosen.has(e.id));
+  const toggle = (e, on) => setChosen((m) => { const n = new Map(m); if (on) n.set(e.id, e); else n.delete(e.id); return n; });
+  const toggleShown = (on) => setChosen((m) => { const n = new Map(m); for (const e of selectable) { if (on) n.set(e.id, e); else n.delete(e.id); } return n; });
+  const tooMany = chosen.size > room;
+  const note = found && employeeNote({ term: q.trim(), total: found.total, shown: shown.length });
+
+  return (
+    <Modal title="Add employees" onClose={onClose} wide footer={<>
+      <span className={tooMany ? 'warn-text small' : 'muted small'}>
+        {tooMany ? `You can add ${room} more row${room === 1 ? '' : 's'} in this batch (${MAX_ROWS} at most). Untick ${chosen.size - room}.` : `${chosen.size} selected`}
+      </span>
+      <div className="spacer" />
+      <button type="button" className="btn" onClick={onClose}>Cancel</button>
+      <button type="button" className="btn primary" disabled={!chosen.size || tooMany} onClick={() => onAdd(roleId, [...chosen.values()])}>
+        Add {chosen.size || ''} employee{chosen.size === 1 ? '' : 's'}
+      </button>
+    </>}>
+      <p className="muted small">Each employee gets their own copy of the document and signs it in the SignDesk Signer app, after a staff member unlocks the app with their CNIC. Only active employees are listed.</p>
+      {roles.length > 1 && (
+        <label className="field-label">Add them as
+          <select className="input" value={roleId} onChange={(e) => setRoleId(e.target.value)}>
+            {roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+        </label>
+      )}
+      <input className="input" autoFocus placeholder="Search by name, employee code or CNIC" value={q} onChange={(e) => setQ(e.target.value)} />
+      {error && <div className="alert error">{error}</div>}
+      {!found && !error && <div className="center-block"><div className="spinner" /></div>}
+      {note && <p className={found.total === 0 ? 'alert' : 'muted small'}>{note}</p>}
+      {shown.length > 0 && (
+        <div className="employee-pick">
+          <label className="check employee-pick-all">
+            <input type="checkbox" checked={allShownChosen} disabled={!selectable.length} onChange={(e) => toggleShown(e.target.checked)} />
+            Select all {selectable.length} shown
+          </label>
+          <ul>
+            {shown.map((e) => (
+              <li key={e.id}>
+                <label className="check">
+                  <input type="checkbox" checked={already.has(e.id) || chosen.has(e.id)} disabled={already.has(e.id)} onChange={(ev) => toggle(e, ev.target.checked)} />
+                  <span><b>{e.fullName}</b> <span className="muted small">{employeeLabel(e)}{already.has(e.id) ? ' · already added' : ''}</span></span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Modal>
   );
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../auth.jsx';
-import { searchEmployees, employeeLabel, EMPLOYEE_LOOKUP_PERMISSIONS } from '../lib/employees.js';
+import { searchEmployees, employeeLabel, employeeNote, EMPLOYEE_LOOKUP_PERMISSIONS } from '../lib/employees.js';
 import { api, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
@@ -637,27 +637,31 @@ function AddRecipient({ onAdd, disabled, exclude, employees = false, excludeEmpl
   const [email, setEmail] = useState('');
   const [save, setSave] = useState(true);
   const [matches, setMatches] = useState([]);           // [{ contact }] and [{ employee }]
+  const [note, setNote] = useState(null);               // what the employee search found, e.g. "No employee matches …"
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
   const term = (name || email).trim();
+  // Employees are listed as soon as the box is focused, before anything is typed.
+  const searchEmps = employees && !email.trim();
 
   useEffect(() => {
-    if (term.length < 1) { setMatches([]); return; }
+    if (!open || (!searchEmps && !term)) { setMatches([]); setNote(null); return; }
     let cancelled = false;
     const t = setTimeout(async () => {
       const [contacts, emps] = await Promise.all([
-        api(`/contacts?q=${encodeURIComponent(term)}&limit=8`).then((d) => d.contacts).catch(() => []),
-        employees && !email.trim() ? searchEmployees(term).catch(() => []) : [],
+        term ? api(`/contacts?q=${encodeURIComponent(term)}&limit=8`).then((d) => d.contacts).catch(() => []) : [],
+        searchEmps ? searchEmployees(term).catch(() => null) : null,
       ]);
       if (cancelled) return;
       setMatches([
-        ...emps.filter((e) => !excludeEmployees.includes(e.id)).map((employee) => ({ employee })),
+        ...(emps?.employees || []).filter((e) => !excludeEmployees.includes(e.id)).map((employee) => ({ employee })),
         ...contacts.filter((c) => !exclude.includes(c.email.toLowerCase())).map((contact) => ({ contact })),
       ]);
+      setNote(emps ? employeeNote({ term, total: emps.total, shown: emps.employees.length }) : null);
       setHi(0);
-    }, 150);
+    }, term ? 150 : 0);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [term]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [term, open, searchEmps]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reset = () => { setName(''); setEmail(''); setMatches([]); setOpen(false); };
   const pick = (m) => {
@@ -685,8 +689,9 @@ function AddRecipient({ onAdd, disabled, exclude, employees = false, excludeEmpl
       <div className="combo">
         <input className="input" placeholder={employees ? 'Signer name, or search contacts and employees' : 'Signer name, or search contacts'} value={name} maxLength={120}
           onChange={(e) => { setName(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)} onKeyDown={onKey} />
-        {open && matches.length > 0 && (
+        {open && (matches.length > 0 || note) && (
           <ul className="combo-list" role="listbox">
+            {note && <li className="combo-note" role="presentation">{note}</li>}
             {matches.map((m, i) => (
               <li key={m.employee ? `e${m.employee.id}` : m.contact.id} role="option" aria-selected={i === hi}>
                 <button type="button" className={i === hi ? 'hi' : ''} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(m)}>

@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api.js';
 import Modal from '../components/Modal.jsx';
 import ShareModal from '../components/ShareModal.jsx';
 import { useAuth } from '../auth.jsx';
 import { TypeFilter, TypeBadge, matchesType } from '../components/DocumentTypes.jsx';
+import NewDocumentDialog from '../components/NewDocumentDialog.jsx';
 
 export default function Templates() {
   const { can } = useAuth();
@@ -14,28 +15,21 @@ export default function Templates() {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [creating, setCreating] = useState(false);   // the "New document" dialog
   const [confirmDelete, setConfirmDelete] = useState(null);
-  const inputRef = useRef(null);
   const nav = useNavigate();
 
   const reload = () => api('/templates').then((d) => setTemplates(d.templates)).catch((e) => setError(e.message));
   useEffect(() => { reload(); }, []);
 
-  const upload = async (file) => {
-    if (!file) return;
-    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) { setError('Please choose a PDF file'); return; }
-    setBusy(true);
-    setError('');
-    try {
-      const fd = new FormData();
-      fd.append('file', file);
-      const d = await api('/templates', { method: 'POST', body: fd });
-      nav(`/templates/${d.template.id}/edit`);
-    } catch (e) {
-      setError(e.message);
-      setBusy(false);
-    }
+  // Errors are shown in the dialog.
+  const upload = async ({ file, typeId, title }) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('typeId', typeId);
+    fd.append('title', title);
+    const d = await api('/templates', { method: 'POST', body: fd });
+    nav(`/templates/${d.template.id}/edit`);
   };
 
   const duplicate = async (t) => {
@@ -68,11 +62,9 @@ export default function Templates() {
           <p className="muted">Prepare a PDF once, then reuse it. Each use creates a separate signing request; the document itself never changes.</p>
         </div>
         {can('templates.create') && (
-          <button type="button" className="btn primary" onClick={() => inputRef.current?.click()} disabled={busy}>
-            {busy ? 'Uploading…' : '+ New document'}
-          </button>
+          <button type="button" className="btn primary" onClick={() => setCreating(true)}>+ New document</button>
         )}
-        <input ref={inputRef} type="file" accept="application/pdf" hidden onChange={(e) => upload(e.target.files?.[0])} />
+        {creating && <NewDocumentDialog onUpload={upload} onClose={() => setCreating(false)} />}
       </div>
 
       {error && <div className="alert error">{error}</div>}
