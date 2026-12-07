@@ -169,6 +169,8 @@ The **Employees** page (permissions `employees.view` and `employees.manage`) lis
 
 ## Production
 
+For an on-premises install (service, HTTPS, secrets, backups) see [DEPLOYMENT.md](DEPLOYMENT.md).
+
 ```bash
 npm run install:all
 npm run build                 # builds client/dist, which the API server then serves
