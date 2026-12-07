@@ -1,0 +1,447 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import { z } from 'zod';
+import { query, tx } from '../db.js';
+import { requireAuth } from '../auth.js';
+import { logActivity } from '../services/activity.js';
+import { parse, badRequest, notFound, forbidden } from '../http.js';
+import { logEvent } from '../services/audit.js';
+import { inspectPdf } from '../services/pdf.js';
+import { saveFile, readFile, deleteFile, sha256 } from '../services/storage.js';
+import { loadDocument, loadRecipients, loadFields, signingLink } from '../services/documents.js';
+import { pdfUpload, resolveContact, FIELD_TYPES } from './documents.js';
+
+/*
+ * Templates: a PDF plus fields assigned to roles ("Tenant", "Landlord", ...).
+ * A template is never changed by using it: "use" copies the PDF and fields into a new,
+ * independent document. Shared templates can be used (and duplicated) by every user,
+ * but only the owner can edit or delete them.
+ */
+
+export const templatesRouter = Router();
+templatesRouter.use(requireAuth);
+
+const uuid = z.string().uuid();
+const actor = (u) => `${u.name} <${u.email}>`;
+const MAX_BULK = 200;
+
+async function loadTemplate(id) {
+  const { rows } = await query('SELECT * FROM templates WHERE id = $1', [id]);
+  return rows[0] ?? null;
+}
+
+/** A template the user may use: their own, or one shared by someone else. */
+async function usableTemplate(req) {
+  const t = await loadTemplate(parse(uuid, req.params.id));
+  if (!t || (t.owner_id !== req.user.id && !t.shared)) throw notFound('Template not found');
+  return t;
+}
+
+/** A template the user may change: their own only. */
+async function ownTemplate(req) {
+  const t = await usableTemplate(req);
+  if (t.owner_id !== req.user.id) throw forbidden('Only the owner can change this template. Duplicate it to make your own copy.');
+  return t;
+}
+
+const loadRoles = (id, c = { query }) =>
+  c.query('SELECT * FROM template_roles WHERE template_id = $1 ORDER BY sort_order, name', [id]).then((r) => r.rows);
+const loadTemplateFields = (id, c = { query }) =>
+  c.query('SELECT * FROM template_fields WHERE template_id = $1 ORDER BY page, y, x', [id]).then((r) => r.rows);
+
+const publicTemplate = (t, viewer, extra = {}) => ({
+  id: t.id,
+  title: t.title,
+  description: t.description,
+  pageCount: t.page_count,
+  signingOrder: t.signing_order,
+  shared: t.shared,
+  useCount: t.use_count,
+  isOwner: t.owner_id === viewer.id,
+  createdAt: t.created_at,
+  updatedAt: t.updated_at,
+  ...extra,
+});
+
+async function fullTemplate(t, viewer) {
+  const [roles, fields, owner] = await Promise.all([
+    loadRoles(t.id),
+    loadTemplateFields(t.id),
+    query('SELECT name FROM users WHERE id = $1', [t.owner_id]).then((r) => r.rows[0]),
+  ]);
+  return {
+    template: publicTemplate(t, viewer, { ownerName: owner?.name ?? null }),
+    roles: roles.map((r) => ({ id: r.id, name: r.name, order: r.sort_order, color: r.color })),
+    fields: fields.map((f) => ({
+      id: f.id, roleId: f.role_id, type: f.type, page: f.page,
+      x: f.x, y: f.y, width: f.width, height: f.height, required: f.required, label: f.label, fontSize: f.font_size,
+      defaultValue: f.default_value, locked: f.locked,
+    })),
+  };
+}
+
+async function readPdfUpload(req) {
+  if (!req.file) throw badRequest('Attach a PDF file in the "file" field');
+  const buf = req.file.buffer;
+  if (buf.subarray(0, 5).toString('latin1') !== '%PDF-') throw badRequest('Only PDF files are supported');
+  try {
+    const { pageCount } = await inspectPdf(buf);
+    return { buf, pageCount };
+  } catch (e) {
+    if (/encrypted/i.test(String(e?.message))) throw badRequest('Password-protected PDFs are not supported');
+    throw badRequest('This file could not be read as a PDF');
+  }
+}
+
+/* ---------------------------------------------------------------- list / create */
+
+templatesRouter.get('/', async (req, res) => {
+  const { rows } = await query(
+    `SELECT t.*, u.name AS owner_name,
+            (SELECT count(*)::int FROM template_roles r WHERE r.template_id = t.id) AS role_count,
+            (SELECT count(*)::int FROM template_fields f WHERE f.template_id = t.id) AS field_count
+       FROM templates t JOIN users u ON u.id = t.owner_id
+      WHERE t.owner_id = $1 OR (t.shared AND u.disabled_at IS NULL)
+      ORDER BY t.updated_at DESC`,
+    [req.user.id],
+  );
+  res.json({
+    templates: rows.map((t) => publicTemplate(t, req.user, {
+      ownerName: t.owner_name, roleCount: t.role_count, fieldCount: t.field_count,
+    })),
+  });
+});
+
+templatesRouter.post('/', pdfUpload.single('file'), async (req, res) => {
+  const { buf, pageCount } = await readPdfUpload(req);
+  const title = String(req.body.title || req.file.originalname || 'Untitled').replace(/\.pdf$/i, '').slice(0, 200) || 'Untitled';
+  const rel = await saveFile('templates', 'pdf', buf);
+  const { rows } = await query(
+    `INSERT INTO templates (owner_id, title, page_count, file, file_sha256) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+    [req.user.id, title, pageCount, rel, sha256(buf)],
+  );
+  // Start with one role so fields can be placed straight away.
+  await query(`INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,'Signer 1',1,'#2563eb')`, [rows[0].id]);
+  await logActivity({ user: req.user, action: 'Template created', req, target: { type: 'template', id: rows[0].id, label: title } });
+  res.status(201).json(await fullTemplate(rows[0], req.user));
+});
+
+/** Save one of your documents (any status) as a template: original PDF + field layout, signers become roles. */
+templatesRouter.post('/from-document/:docId', async (req, res) => {
+  const doc = await loadDocument(parse(uuid, req.params.docId));
+  if (!doc || doc.owner_id !== req.user.id) throw notFound('Document not found');
+  const [recipients, fields, buf] = await Promise.all([loadRecipients(doc.id), loadFields(doc.id), readFile(doc.original_file)]);
+  const rel = await saveFile('templates', 'pdf', buf);
+  const t = await tx(async (c) => {
+    const { rows } = await c.query(
+      `INSERT INTO templates (owner_id, title, page_count, file, file_sha256, signing_order)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [req.user.id, doc.title, doc.page_count, rel, doc.original_sha256, doc.signing_order],
+    );
+    const roleByRecipient = new Map();
+    for (const [i, r] of recipients.entries()) {
+      // Signer names are personal; templates use neutral role names the owner can rename.
+      const name = r.role_name || `Signer ${i + 1}`;
+      const role = await c.query(
+        'INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,$2,$3,$4) RETURNING id',
+        [rows[0].id, name, i + 1, r.color],
+      );
+      roleByRecipient.set(r.id, role.rows[0].id);
+    }
+    if (!recipients.length) {
+      await c.query(`INSERT INTO template_roles (template_id, name, sort_order) VALUES ($1,'Signer 1',1)`, [rows[0].id]);
+    }
+    for (const f of fields) {
+      await c.query(
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        [rows[0].id, roleByRecipient.get(f.recipient_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked],
+      );
+    }
+    return rows[0];
+  }).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
+  await logActivity({
+    user: req.user, action: 'Template created from document', req,
+    target: { type: 'template', id: t.id, label: t.title }, details: { documentId: doc.id },
+  });
+  res.status(201).json(await fullTemplate(t, req.user));
+});
+
+/* ---------------------------------------------------------------- read */
+
+templatesRouter.get('/:id', async (req, res) => {
+  res.json(await fullTemplate(await usableTemplate(req), req.user));
+});
+
+templatesRouter.get('/:id/file', async (req, res) => {
+  const t = await usableTemplate(req);
+  res.set('Content-Type', 'application/pdf');
+  res.set('Cache-Control', 'private, no-store');
+  res.set('Content-Disposition', `inline; filename="${t.title.replace(/[^\w.-]+/g, '_')}.pdf"`);
+  res.send(await readFile(t.file));
+});
+
+/* ---------------------------------------------------------------- edit (owner only) */
+
+const frac = z.number().min(0).max(1);
+const setupSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  description: z.string().trim().max(1000).optional().nullable(),
+  signingOrder: z.boolean(),
+  shared: z.boolean(),
+  roles: z.array(z.object({
+    key: z.string().min(1).max(64), // existing role id, or a client-side temporary key
+    name: z.string().trim().min(1).max(80),
+    color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  })).min(1, 'Add at least one role').max(20),
+  fields: z.array(z.object({
+    roleKey: z.string().min(1).max(64),
+    type: z.enum(FIELD_TYPES),
+    page: z.number().int().min(0),
+    x: frac, y: frac, width: z.number().gt(0).max(1), height: z.number().gt(0).max(1),
+    required: z.boolean().default(true),
+    label: z.string().max(120).optional().nullable(),
+    fontSize: z.number().min(4).max(72).optional().nullable(),   // points; null = automatic
+    defaultValue: z.string().max(500).optional().nullable(),     // pre-filled by the sender (NAME, TEXT)
+    locked: z.boolean().optional(),                              // signer cannot change defaultValue
+  })).max(500),
+});
+
+const prefill = (f) => {
+  const v = ['NAME', 'TEXT'].includes(f.type) ? (f.defaultValue ?? '').trim() || null : null;
+  return [v, !!(v && f.locked)];
+};
+
+templatesRouter.put('/:id/setup', async (req, res) => {
+  const t = await ownTemplate(req);
+  const body = parse(setupSchema, req.body);
+  const keys = new Set(body.roles.map((r) => r.key));
+  if (keys.size !== body.roles.length) throw badRequest('Duplicate role keys');
+  const names = new Set(body.roles.map((r) => r.name.toLowerCase()));
+  if (names.size !== body.roles.length) throw badRequest('Each role needs a different name');
+  for (const f of body.fields) {
+    if (!keys.has(f.roleKey)) throw badRequest('A field is assigned to an unknown role');
+    if (f.page >= t.page_count) throw badRequest('A field is on a page that does not exist');
+    if (f.x + f.width > 1.0001 || f.y + f.height > 1.0001) throw badRequest('A field extends past the page edge');
+  }
+
+  await tx(async (c) => {
+    const existing = (await c.query('SELECT id FROM template_roles WHERE template_id = $1', [t.id])).rows.map((r) => r.id);
+    const keep = body.roles.map((r) => r.key).filter((k) => existing.includes(k));
+    await c.query('DELETE FROM template_fields WHERE template_id = $1', [t.id]);
+    await c.query('DELETE FROM template_roles WHERE template_id = $1 AND NOT (id = ANY($2::uuid[]))', [t.id, keep]);
+    const idByKey = new Map();
+    for (const [i, r] of body.roles.entries()) {
+      if (existing.includes(r.key)) {
+        await c.query('UPDATE template_roles SET name = $2, sort_order = $3, color = COALESCE($4, color) WHERE id = $1',
+          [r.key, r.name, i + 1, r.color ?? null]);
+        idByKey.set(r.key, r.key);
+      } else {
+        const { rows } = await c.query(
+          `INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,$2,$3,COALESCE($4,'#2563eb')) RETURNING id`,
+          [t.id, r.name, i + 1, r.color ?? null]);
+        idByKey.set(r.key, rows[0].id);
+      }
+    }
+    for (const f of body.fields) {
+      await c.query(
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        [t.id, idByKey.get(f.roleKey), f.type, f.page, f.x, f.y, f.width, f.height,
+          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, ['NAME', 'DATE', 'TEXT'].includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)]);
+    }
+    await c.query(
+      'UPDATE templates SET title = $2, description = $3, signing_order = $4, shared = $5, updated_at = now() WHERE id = $1',
+      [t.id, body.title, body.description || null, body.signingOrder, body.shared]);
+  });
+  if (body.shared !== t.shared) {
+    await logActivity({
+      user: req.user, action: body.shared ? 'Template shared with all users' : 'Template sharing turned off', req,
+      target: { type: 'template', id: t.id, label: body.title },
+    });
+  }
+  res.json(await fullTemplate(await loadTemplate(t.id), req.user));
+});
+
+/** Copy a template (yours or a shared one) into a new template that you own. */
+templatesRouter.post('/:id/duplicate', async (req, res) => {
+  const src = await usableTemplate(req);
+  const rel = await saveFile('templates', 'pdf', await readFile(src.file));
+  const t = await tx(async (c) => {
+    const { rows } = await c.query(
+      `INSERT INTO templates (owner_id, title, description, page_count, file, file_sha256, signing_order)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [req.user.id, `Copy of ${src.title}`.slice(0, 200), src.description, src.page_count, rel, src.file_sha256, src.signing_order]);
+    const roleMap = new Map();
+    for (const r of await loadRoles(src.id, c)) {
+      const n = await c.query('INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,$2,$3,$4) RETURNING id',
+        [rows[0].id, r.name, r.sort_order, r.color]);
+      roleMap.set(r.id, n.rows[0].id);
+    }
+    for (const f of await loadTemplateFields(src.id, c)) {
+      await c.query(
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        [rows[0].id, roleMap.get(f.role_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked]);
+    }
+    return rows[0];
+  }).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
+  await logActivity({ user: req.user, action: 'Template duplicated', req, target: { type: 'template', id: t.id, label: t.title }, details: { from: src.id } });
+  res.status(201).json(await fullTemplate(t, req.user));
+});
+
+/** Deleting a template never touches documents created from it (they have their own copy of the PDF). */
+templatesRouter.delete('/:id', async (req, res) => {
+  const t = await ownTemplate(req);
+  await query('DELETE FROM templates WHERE id = $1', [t.id]);
+  await deleteFile(t.file).catch(() => {});
+  await logActivity({ user: req.user, action: 'Template deleted', req, target: { type: 'template', id: t.id, label: t.title } });
+  res.status(204).end();
+});
+
+/* ---------------------------------------------------------------- use: create documents */
+
+const signerSchema = z.object({
+  roleId: z.string().uuid(),
+  name: z.string().trim().min(1).max(120),
+  email: z.string().trim().toLowerCase().email().max(254).optional().or(z.literal('')).nullable(),
+  contactId: z.string().uuid().optional().nullable(),
+  saveToContacts: z.boolean().optional(),
+  accessCode: z.string().max(64).optional().or(z.literal('')),
+});
+const signersSchema = z.array(signerSchema).min(1).max(20);
+
+/** Every role must get exactly one signer. Returns signers in role order. */
+function matchSigners(roles, signers, where = '') {
+  const byRole = new Map();
+  for (const s of signers) {
+    if (!roles.some((r) => r.id === s.roleId)) throw badRequest(`${where}A signer is assigned to a role this template doesn't have`);
+    if (byRole.has(s.roleId)) throw badRequest(`${where}Each role can only have one signer`);
+    byRole.set(s.roleId, s);
+  }
+  const missing = roles.filter((r) => !byRole.has(r.id));
+  if (missing.length) throw badRequest(`${where}Choose a signer for ${missing.map((r) => r.name).join(', ')}`);
+  return roles.map((r) => ({ role: r, signer: byRole.get(r.id) }));
+}
+
+/**
+ * Create one independent document from a template inside transaction `c`.
+ * The PDF bytes are written to a new file first (`rel`), so the template file is never shared.
+ */
+async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title, send, rel }) {
+  const { rows } = await c.query(
+    `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256, signing_order, template_id, template_title)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+    [user.id, title, t.page_count, rel, t.file_sha256, t.signing_order, t.id, t.title]);
+  const doc = rows[0];
+  await logEvent({
+    documentId: doc.id, actor: actor(user), action: 'Document created from template', req,
+    details: { template: t.title, templateId: t.id, pages: t.page_count, sha256: t.file_sha256 },
+  }, c);
+
+  const recipientByRole = new Map();
+  for (const [i, { role, signer }] of pairs.entries()) {
+    const contactId = await resolveContact(c, user.id, signer);
+    const codeHash = signer.accessCode ? await bcrypt.hash(signer.accessCode, 10) : null;
+    const token = send ? crypto.randomBytes(32).toString('base64url') : null;
+    const r = await c.query(
+      `INSERT INTO recipients (document_id, name, email, sort_order, color, access_code_hash, contact_id, role_name, token)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id, name, token`,
+      [doc.id, signer.name, signer.email || null, i + 1, role.color, codeHash, contactId, role.name, token]);
+    recipientByRole.set(role.id, r.rows[0]);
+  }
+  for (const f of fields) {
+    await c.query(
+      `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+      [doc.id, recipientByRole.get(f.role_id).id, f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked]);
+  }
+  if (send) {
+    await c.query(`UPDATE documents SET status = 'SENT', sent_at = now(), updated_at = now() WHERE id = $1`, [doc.id]);
+    await logEvent({
+      documentId: doc.id, actor: actor(user), action: 'Signing links created', req,
+      details: { signers: pairs.map((p) => p.signer.name), signingOrder: t.signing_order },
+    }, c);
+  }
+  await c.query('UPDATE templates SET use_count = use_count + 1 WHERE id = $1', [t.id]);
+  return {
+    id: doc.id,
+    title,
+    status: send ? 'SENT' : 'DRAFT',
+    signers: pairs.map(({ role, signer }) => ({
+      role: role.name, name: signer.name, email: signer.email || null,
+      link: signingLink(recipientByRole.get(role.id).token),
+    })),
+  };
+}
+
+/** Before sending, every role needs at least one field (a signer with nothing to do can't finish). */
+function checkSendable(roles, fields) {
+  const empty = roles.filter((r) => !fields.some((f) => f.role_id === r.id));
+  if (empty.length) throw badRequest(`${empty.map((r) => r.name).join(', ')} has no fields. Edit the template first.`);
+}
+
+templatesRouter.post('/:id/use', async (req, res) => {
+  const t = await usableTemplate(req);
+  const body = parse(z.object({
+    title: z.string().trim().max(200).optional(),
+    send: z.boolean().default(true),
+    signers: signersSchema,
+  }), req.body);
+  const [roles, fields] = await Promise.all([loadRoles(t.id), loadTemplateFields(t.id)]);
+  const pairs = matchSigners(roles, body.signers);
+  if (body.send) checkSendable(roles, fields);
+
+  const rel = await saveFile('documents', 'pdf', await readFile(t.file));
+  const result = await tx((c) => createFromTemplate(c, {
+    t, roles, fields, user: req.user, req, pairs, send: body.send, rel, title: body.title || t.title,
+  })).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
+  await logActivity({
+    user: req.user, action: 'Document created from template', req,
+    target: { type: 'document', id: result.id, label: result.title }, details: { templateId: t.id, template: t.title },
+  });
+  res.status(201).json({ document: result });
+});
+
+/**
+ * Bulk send: one separate document (with its own signing links) per row of signers.
+ * All rows are validated first; then each row is created in its own transaction and
+ * reported individually, so one bad row doesn't undo the others.
+ */
+templatesRouter.post('/:id/bulk', async (req, res) => {
+  const t = await usableTemplate(req);
+  const body = parse(z.object({
+    rows: z.array(z.object({ title: z.string().trim().max(200).optional(), signers: signersSchema }))
+      .min(1, 'Add at least one row').max(MAX_BULK, `At most ${MAX_BULK} rows at a time`),
+  }), req.body);
+  const [roles, fields] = await Promise.all([loadRoles(t.id), loadTemplateFields(t.id)]);
+  checkSendable(roles, fields);
+  const plans = body.rows.map((row, i) => ({
+    row: i + 1,
+    pairs: matchSigners(roles, row.signers, `Row ${i + 1}: `),
+    title: row.title || `${t.title} – ${row.signers.map((s) => s.name).join(', ')}`.slice(0, 200),
+  }));
+
+  const pdf = await readFile(t.file);
+  const results = [];
+  for (const p of plans) {
+    const rel = await saveFile('documents', 'pdf', pdf);
+    try {
+      const doc = await tx((c) => createFromTemplate(c, {
+        t, roles, fields, user: req.user, req, pairs: p.pairs, send: true, rel, title: p.title,
+      }));
+      results.push({ row: p.row, ok: true, document: doc });
+    } catch (e) {
+      await deleteFile(rel).catch(() => {});
+      results.push({ row: p.row, ok: false, error: e.status ? e.message : 'Could not create this document' });
+      if (!e.status) console.error('[templates] bulk row failed', e);
+    }
+  }
+  const created = results.filter((r) => r.ok).length;
+  await logActivity({
+    user: req.user, action: 'Bulk send from template', req,
+    target: { type: 'template', id: t.id, label: t.title }, details: { rows: plans.length, created },
+  });
+  res.status(201).json({ created, failed: results.length - created, results });
+});

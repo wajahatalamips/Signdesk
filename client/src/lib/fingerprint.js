@@ -1,0 +1,142 @@
+// Fingerprint (thumbprint) capture drivers.
+//
+// Browsers cannot talk to USB fingerprint scanners directly. Scanner vendors ship a small
+// background service that runs on the signer's PC and exposes capture over localhost; the
+// web page calls that service. Each driver below wraps one vendor service and returns a PNG
+// data URL plus quality info.
+//
+// Driver endpoints can be overridden at build time with VITE_FP_* environment variables.
+// Verify the endpoint and response format against your device's SDK documentation; vendors
+// occasionally change ports or field names between versions.
+
+const env = import.meta.env;
+
+/** Convert any browser-decodable image (BMP/JPEG/PNG base64) to a PNG data URL, cropped to its content. */
+export async function toPngDataUrl(src, { maxSide = 600 } = {}) {
+  const img = await new Promise((resolve, reject) => {
+    const i = new Image();
+    i.onload = () => resolve(i);
+    i.onerror = () => reject(new Error('The scanner returned an image the browser could not read'));
+    i.src = src;
+  });
+  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * scale));
+  const h = Math.max(1, Math.round(img.naturalHeight * scale));
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  return c.toDataURL('image/png');
+}
+
+async function postJson(url, body, timeoutMs) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    return await res.json();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function postForm(url, params, timeoutMs) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+      signal: ctrl.signal,
+    });
+    return await res.json();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function serviceError(driver, err) {
+  if (err?.name === 'AbortError') return new Error('The scanner did not respond in time. Place your thumb on the scanner and try again.');
+  if (err instanceof TypeError) {
+    return new Error(
+      `Could not reach the ${driver.name} service at ${driver.url}. Check that the scanner is plugged in and its ` +
+      'service is running. If it uses https, open that address once in this browser and accept the certificate.',
+    );
+  }
+  return err;
+}
+
+export const DRIVERS = {
+  // SecuGen Hamster series via SecuGen WebAPI (SgiBioSrv).
+  secugen: {
+    id: 'secugen',
+    name: 'SecuGen (WebAPI)',
+    url: env.VITE_FP_SECUGEN_URL || 'https://localhost:8443/SGIFPCapture',
+    async capture({ timeoutSec = 15, quality = 50 } = {}) {
+      let r;
+      try {
+        r = await postForm(this.url, {
+          Timeout: String(timeoutSec * 1000),
+          Quality: String(quality),
+          licstr: env.VITE_FP_SECUGEN_LICENSE || '',
+          templateFormat: 'ISO',
+        }, (timeoutSec + 5) * 1000);
+      } catch (e) {
+        throw serviceError(this, e);
+      }
+      if (Number(r.ErrorCode) !== 0 || !r.BMPBase64) {
+        throw new Error(`Scanner error ${r.ErrorCode}${r.ErrorDescription ? `: ${r.ErrorDescription}` : ''}`);
+      }
+      return {
+        image: await toPngDataUrl(`data:image/bmp;base64,${r.BMPBase64}`),
+        quality: r.ImageQuality != null ? Number(r.ImageQuality) : undefined,
+        nfiq: r.NFIQ != null ? Number(r.NFIQ) : undefined,
+        device: [r.Manufacturer || 'SecuGen', r.Model].filter(Boolean).join(' '),
+      };
+    },
+  },
+
+  // Mantra MFS100 / MFS110 via the Mantra client service.
+  mantra: {
+    id: 'mantra',
+    name: 'Mantra MFS100',
+    url: env.VITE_FP_MANTRA_URL || 'http://localhost:8004/mfs100/capture',
+    async capture({ timeoutSec = 15, quality = 60 } = {}) {
+      let r;
+      try {
+        r = await postJson(this.url, { Quality: String(quality), TimeOut: String(timeoutSec) }, (timeoutSec + 5) * 1000);
+      } catch (e) {
+        throw serviceError(this, e);
+      }
+      if (String(r.ErrorCode) !== '0' || !r.BitmapData) {
+        throw new Error(`Scanner error ${r.ErrorCode}${r.ErrorDescription ? `: ${r.ErrorDescription}` : ''}`);
+      }
+      return {
+        image: await toPngDataUrl(`data:image/bmp;base64,${r.BitmapData}`),
+        quality: r.Quality != null ? Number(r.Quality) : undefined,
+        nfiq: r.Nfiq != null ? Number(r.Nfiq) : undefined,
+        device: 'Mantra MFS100',
+      };
+    },
+  },
+
+  // Fallback with no scanner: the signer uploads a photo or scan of their thumbprint.
+  upload: {
+    id: 'upload',
+    name: 'Upload an image',
+    url: null,
+  },
+};
+
+const enabled = (env.VITE_FP_DRIVERS || 'secugen,mantra,upload').split(',').map((s) => s.trim()).filter((d) => DRIVERS[d]);
+export const ENABLED_DRIVERS = enabled.length ? enabled : ['upload'];
+export const DEFAULT_DRIVER = ENABLED_DRIVERS.includes(env.VITE_FP_DEFAULT) ? env.VITE_FP_DEFAULT : ENABLED_DRIVERS[0];

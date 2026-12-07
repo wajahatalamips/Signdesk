@@ -1,0 +1,211 @@
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import rateLimit from 'express-rate-limit';
+import { z } from 'zod';
+import { query, tx } from '../db.js';
+import { parse, badRequest, notFound, conflict, HttpError } from '../http.js';
+import { logEvent } from '../services/audit.js';
+import { saveFile, readFile } from '../services/storage.js';
+import { decodePng } from '../services/images.js';
+import { loadRecipients, loadFields, publicField, finalizeIfComplete } from '../services/documents.js';
+import { contactForSigner, loadSavedValues, saveSignerValues, deleteFiles } from '../services/savedValues.js';
+
+// Public routes, authorised only by the random token in the signing link
+// (plus the optional access code set by the sender).
+export const signRouter = Router();
+
+signRouter.use(rateLimit({ windowMs: 60 * 1000, limit: 120, standardHeaders: true, legacyHeaders: false }));
+const codeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false });
+
+const tokenSchema = z.string().regex(/^[A-Za-z0-9_-]{20,100}$/);
+
+/** Resolve the signer from the link token and check the access code. Sets req.signer and req.doc. */
+async function loadSigner(req, res, next) {
+  const token = parse(tokenSchema, req.params.token);
+  const { rows } = await query(
+    `SELECT r.*, d.title AS doc_title, d.status AS doc_status, d.page_count, d.signing_order, d.owner_id AS doc_owner_id,
+            d.original_file, d.final_file, d.original_sha256
+       FROM recipients r JOIN documents d ON d.id = r.document_id
+      WHERE r.token = $1`,
+    [token],
+  );
+  const signer = rows[0];
+  if (!signer) throw notFound('This signing link is invalid or no longer active');
+  if (signer.access_code_hash) {
+    const code = String(req.get('x-access-code') || '');
+    if (!code) throw new HttpError(401, 'Access code required', { needsAccessCode: true });
+    if (!(await bcrypt.compare(code, signer.access_code_hash))) {
+      throw new HttpError(401, 'Incorrect access code', { needsAccessCode: true });
+    }
+  }
+  req.signer = signer;
+  next();
+}
+
+const actor = (s) => `${s.name}${s.email ? ` <${s.email}>` : ''}`;
+
+async function signingState(signer) {
+  const recipients = await loadRecipients(signer.document_id);
+  const waitingFor = signer.signing_order
+    ? recipients.filter((r) => r.sort_order < signer.sort_order && r.status !== 'SIGNED').map((r) => r.name)
+    : [];
+  return { recipients, waitingFor };
+}
+
+signRouter.get('/:token', codeLimiter, loadSigner, async (req, res) => {
+  const s = req.signer;
+  if (s.status === 'PENDING' && s.doc_status === 'SENT') {
+    await tx(async (c) => {
+      const u = await c.query(
+        `UPDATE recipients SET status = 'VIEWED', viewed_at = now() WHERE id = $1 AND status = 'PENDING' RETURNING id`, [s.id]);
+      // Only the request that actually changed the status logs the event (no duplicates on parallel loads).
+      if (u.rowCount) await logEvent({ documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Document opened by signer', req }, c);
+    });
+    s.status = 'VIEWED';
+  }
+  const { recipients, waitingFor } = await signingState(s);
+  const fields = (await loadFields(s.document_id)).filter((f) => f.recipient_id === s.id);
+  const canSign = s.doc_status === 'SENT' && ['PENDING', 'VIEWED'].includes(s.status) && waitingFor.length === 0;
+  // Details this signer saved on an earlier document from the same sender fill in automatically.
+  const contactId = canSign ? await contactForSigner({ query }, s, s.doc_owner_id) : null;
+  res.set('Cache-Control', 'private, no-store');
+  res.json({
+    document: { title: s.doc_title, status: s.doc_status, pageCount: s.page_count, hasFinal: !!s.final_file },
+    recipient: { id: s.id, name: s.name, email: s.email, status: s.status },
+    signers: recipients.map((r) => ({ name: r.name, status: r.status, isYou: r.id === s.id })),
+    fields: fields.map(publicField),
+    canSign,
+    waitingFor,
+    // Details can be saved for signers with an email or a contact; thumbprints never are.
+    canSaveDetails: canSign && !!(s.email || s.contact_id),
+    saved: contactId ? await loadSavedValues(contactId) : null,
+  });
+});
+
+signRouter.get('/:token/file', loadSigner, async (req, res) => {
+  const s = req.signer;
+  const wantFinal = req.query.version === 'final';
+  if (wantFinal && !s.final_file) throw notFound('The signed PDF is not ready yet');
+  if (wantFinal && req.query.download) {
+    await logEvent({ documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Signed PDF downloaded by signer', req });
+  }
+  res.set('Content-Type', 'application/pdf');
+  res.set('Cache-Control', 'private, no-store');
+  const name = `${s.doc_title.replace(/[^\w.-]+/g, '_')}${wantFinal ? '-signed' : ''}.pdf`;
+  res.set('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename="${name}"`);
+  res.send(await readFile(wantFinal ? s.final_file : s.original_file));
+});
+
+const valueSchema = z.object({
+  text: z.string().max(500).optional(),
+  image: z.string().max(3_000_000).optional(), // data:image/png;base64,...
+  meta: z.object({
+    device: z.string().max(80).optional(),
+    quality: z.number().min(0).max(100).optional(),
+    nfiq: z.number().int().min(0).max(5).optional(),
+    capturedAt: z.string().max(40).optional(),
+    method: z.enum(['device', 'upload', 'draw', 'type', 'saved']).optional(),
+  }).optional(),
+});
+const submitSchema = z.object({
+  consent: z.literal(true, { message: 'You must agree to sign electronically' }),
+  values: z.record(z.string().uuid(), valueSchema),
+  // What to do with the signer's saved details: 'all' replaces them with this document's values,
+  // 'new' only fills slots with nothing saved yet (changes stay on this document), 'none' saves nothing.
+  saveDetails: z.enum(['all', 'new', 'none']).default('new'),
+});
+
+signRouter.post('/:token/submit', loadSigner, async (req, res) => {
+  const s = req.signer;
+  if (s.doc_status !== 'SENT') throw conflict('This document is no longer open for signing');
+  if (!['PENDING', 'VIEWED'].includes(s.status)) throw conflict('You have already responded to this document');
+  const { waitingFor } = await signingState(s);
+  if (waitingFor.length) throw conflict(`Waiting for ${waitingFor.join(', ')} to sign first`);
+  const body = parse(submitSchema, req.body);
+
+  const fields = (await loadFields(s.document_id)).filter((f) => f.recipient_id === s.id);
+  const signDate = new Date().toISOString().slice(0, 10);
+  const updates = [];
+  for (const f of fields) {
+    const v = body.values[f.id] ?? {};
+    let text = null;
+    let image = null;
+    let meta = null;
+    switch (f.type) {
+      case 'SIGNATURE':
+      case 'INITIALS':
+      case 'THUMBPRINT':
+        if (v.image) image = decodePng(v.image);
+        if (v.meta) meta = v.meta;
+        if (f.required && !image) throw badRequest(`Please complete the ${f.type.toLowerCase()} field`);
+        break;
+      case 'DATE':
+        text = signDate; // date of signing is set by the server, not the browser
+        break;
+      case 'CHECKBOX':
+        text = v.text === 'true' ? 'true' : 'false';
+        break;
+      default: // NAME, TEXT
+        // A value the sender filled in and locked is stamped as given, whatever the browser sends.
+        text = f.locked && f.default_value ? f.default_value : (v.text ?? '').trim() || null;
+        if (f.required && !text) throw badRequest(`Please fill in ${f.label || f.type.toLowerCase()}`);
+    }
+    updates.push({ f, text, image, meta });
+  }
+
+  const saved = [];
+  for (const u of updates) saved.push({ ...u, file: u.image ? await saveFile('images', 'png', u.image) : null });
+
+  const thumbprints = saved.filter((u) => u.f.type === 'THUMBPRINT' && u.file).map((u) => u.meta ?? {});
+  const savedDetails = await tx(async (c) => {
+    // Re-check status inside the transaction to avoid double submission.
+    const lock = await c.query(
+      `UPDATE recipients SET status = 'SIGNED', signed_at = now(), signer_ip = $2, signer_user_agent = $3
+        WHERE id = $1 AND status IN ('PENDING','VIEWED') RETURNING id`,
+      [s.id, req.ip, String(req.get('user-agent') || '').slice(0, 500)],
+    );
+    if (!lock.rows[0]) throw conflict('You have already responded to this document');
+    for (const u of saved) {
+      await c.query(
+        'UPDATE fields SET value_text = $2, value_file = $3, value_meta = $4, filled_at = now() WHERE id = $1',
+        [u.f.id, u.text, u.file, u.meta],
+      );
+    }
+    await logEvent({
+      documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Document signed', req,
+      details: {
+        fields: saved.length,
+        thumbprints,
+        // How each signature/initials was produced: draw, type or saved (reused from the signer's saved copy)
+        signatureMethods: saved.filter((u) => u.file && u.f.type !== 'THUMBPRINT').map((u) => ({ type: u.f.type, method: u.meta?.method ?? 'draw' })),
+        consent: true,
+        savedDetails: body.saveDetails,
+      },
+    }, c);
+    if (body.saveDetails === 'none') return null;
+    const contactId = await contactForSigner(c, s, s.doc_owner_id, { create: true });
+    if (!contactId) return null;
+    return saveSignerValues(c, { contactId, documentId: s.document_id, updates: saved, mode: body.saveDetails });
+  });
+  if (savedDetails?.oldFiles.length) await deleteFiles(savedDetails.oldFiles);
+
+  let completed = false;
+  try {
+    completed = await finalizeIfComplete(s.document_id);
+  } catch {
+    // The signature is recorded; sealing can be retried by the owner.
+  }
+  res.json({ ok: true, completed, savedDetails: savedDetails?.count ?? 0 });
+});
+
+signRouter.post('/:token/decline', loadSigner, async (req, res) => {
+  const s = req.signer;
+  if (s.doc_status !== 'SENT' || !['PENDING', 'VIEWED'].includes(s.status)) throw conflict('This document can no longer be declined');
+  const { reason } = parse(z.object({ reason: z.string().trim().max(500).optional() }), req.body ?? {});
+  await tx(async (c) => {
+    await c.query(`UPDATE recipients SET status = 'DECLINED', decline_reason = $2, signer_ip = $3 WHERE id = $1`, [s.id, reason || null, req.ip]);
+    await c.query(`UPDATE documents SET status = 'DECLINED', updated_at = now() WHERE id = $1`, [s.document_id]);
+    await logEvent({ documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Signer declined', req, details: { reason } }, c);
+  });
+  res.json({ ok: true });
+});
