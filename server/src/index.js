@@ -18,6 +18,7 @@ import { contactsRouter } from './routes/contacts.js';
 import { templatesRouter } from './routes/templates.js';
 import { employeesRouter } from './routes/employees.js';
 import { documentTypesRouter } from './routes/documentTypes.js';
+import { signerAppRouter } from './routes/signerApp.js';
 import { ensureSuperAdmin } from './auth.js';
 
 export function createApp() {
@@ -68,6 +69,7 @@ export function createApp() {
   app.use('/api/templates', templatesRouter);
   app.use('/api/employees', employeesRouter);
   app.use('/api/document-types', documentTypesRouter);
+  app.use('/api/signer-app', signerAppRouter);
   app.use('/api', () => { throw notFound('Unknown API route'); });
 
   if (config.serveClient && fs.existsSync(path.join(config.clientDist, 'index.html'))) {

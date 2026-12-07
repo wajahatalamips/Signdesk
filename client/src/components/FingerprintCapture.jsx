@@ -87,10 +87,17 @@ export default function FingerprintCapture({ onDone, onClose }) {
           {driverId === 'upload' ? (
             <>
               <p>Upload a clear scan or photo of your thumbprint.</p>
-              <label className="btn">
-                Choose image
-                <input type="file" accept="image/png,image/jpeg,image/bmp,image/webp" hidden onChange={onFile} />
-              </label>
+              <div className="row gap wrap">
+                {/* On phones and tablets this opens the camera directly. */}
+                <label className="btn primary touch-only">
+                  Take photo
+                  <input type="file" accept="image/*" capture="environment" hidden onChange={onFile} />
+                </label>
+                <label className="btn">
+                  Choose image
+                  <input type="file" accept="image/png,image/jpeg,image/bmp,image/webp" hidden onChange={onFile} />
+                </label>
+              </div>
             </>
           ) : (
             <>

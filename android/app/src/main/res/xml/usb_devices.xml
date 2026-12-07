@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ZKTeco: vendor id 0x1B55 = 6997 -->
+    <usb-device vendor-id="6997" />
+</resources>

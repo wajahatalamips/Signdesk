@@ -120,6 +120,23 @@ Documents and signing requests can have a **type**: Employee Agreement, Offer Le
 - The type of a signing request can be changed at any time on its **Info** tab (it's only a label; the change is recorded in the audit trail).
 - Admins rename and delete types under **Admin → Document types** (permission `document_types.manage`). Deleting a type leaves its documents and signing requests without one.
 
+## Signer app (Android)
+
+Employees can sign on an Android phone or tablet with the **SignDesk Signer** app (`android/`, see
+[android/README.md](android/README.md)), or in any browser at `/app`:
+
+1. **Enter your CNIC**, then 2. **the access code**, then 3. **the list of documents waiting for them**; tap one to sign it.
+
+- **Access codes:** set on the **Employees** page (**Set access code**, or when adding the employee). At least 4
+  characters, stored hashed. Five wrong codes lock the app for that employee for 15 minutes; setting a new code unlocks
+  it. A new or removed code signs the employee out on every device.
+- **Which documents appear:** sent documents where the employee is a signer: agreements uploaded from the Employees
+  page, and any document whose signer email matches the employee's email. With signing order, a document shows
+  "Waiting for … to sign first" until it's their turn. Signed documents are listed under **Signed**.
+- **Sessions** last up to 12 hours, and the app signs out after 5 minutes without a tap (shared tablets).
+- **Thumbprints in the app:** a ZKTeco USB scanner on the tablet (once ZKTeco's SDK is added to the build), or a
+  photo of the thumb taken with the camera. In a phone's browser, thumbprints default to photo/upload.
+
 ## Users and roles
 
 A person's **role** is a set of permissions: the most they can ever do. **Access** decides which documents and templates they can do it on: they own it, it was shared with them or one of their teams, it belongs to their team, or their role covers every document. An action needs both. For example, a Viewer given "Can manage" on a document can still only view it.
@@ -151,6 +168,8 @@ The **Employees** page (permissions `employees.view` and `employees.manage`) lis
 **Upload agreement** (needs `employees.manage` and `documents.create`) uploads a PDF as a new document linked to that employee, with the employee already added as the signer. Place the signature fields, create the signing link and send it. Once it is signed, the agreement appears in the employee's signed documents. Employee codes, CNICs and emails are unique (emails ignoring case). Deleting an employee keeps their documents.
 
 ## Production
+
+For an on-premises install (service, HTTPS, secrets, backups) see [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ```bash
 npm run install:all

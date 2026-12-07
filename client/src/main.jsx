@@ -15,6 +15,7 @@ import Templates from './pages/Templates.jsx';
 import TemplateUse from './pages/TemplateUse.jsx';
 import TemplateBulk from './pages/TemplateBulk.jsx';
 import Employees from './pages/Employees.jsx';
+import SignerApp from './pages/SignerApp.jsx';
 import './styles.css';
 import { installResponsiveTables } from './lib/responsiveTables.js';
 
@@ -30,6 +31,7 @@ createRoot(document.getElementById('root')).render(
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/s/:token" element={<SignPage />} />
+          <Route path="/app" element={<SignerApp />} />
           <Route element={<RequireAuth><Layout /></RequireAuth>}>
             <Route index element={<Dashboard />} />
             <Route path="/documents/:id/edit" element={<DocumentEditor key="document" />} />
