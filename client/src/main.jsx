@@ -16,6 +16,9 @@ import TemplateUse from './pages/TemplateUse.jsx';
 import TemplateBulk from './pages/TemplateBulk.jsx';
 import Employees from './pages/Employees.jsx';
 import './styles.css';
+import { installResponsiveTables } from './lib/responsiveTables.js';
+
+installResponsiveTables();
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
