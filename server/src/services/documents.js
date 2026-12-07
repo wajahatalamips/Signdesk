@@ -56,6 +56,7 @@ export const publicDocument = (d) => ({
   completedAt: d.completed_at,
   templateId: d.template_id ?? null,
   templateTitle: d.template_title ?? null,
+  typeId: d.type_id ?? null,
 });
 
 /**

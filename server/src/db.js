@@ -48,4 +48,6 @@ export async function migrate() {
     });
     console.log(`[db] applied migration ${file}`);
   }
+  const { syncSystemRoles } = await import('./services/permissions.js');
+  await syncSystemRoles();
 }

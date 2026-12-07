@@ -324,6 +324,10 @@ test('saved signatures: per-account, replace, delete, isolated between users', a
   assert.ok(r.body.signatures.INITIALS);
 });
 
+// Built-in role ids and a direct way to give a test account a role.
+const roleId = async (key) => (await pool.query('SELECT id FROM roles WHERE key = $1', [key])).rows[0].id;
+const setRole = async (userId, key) => pool.query('UPDATE users SET role_id = $2 WHERE id = $1', [userId, await roleId(key)]);
+
 test('admin: roles, permissions, disable, reset, delete, change password, sign-up switch', async () => {
   const stamp = Date.now();
   const register = async (name) => {
@@ -343,38 +347,45 @@ test('admin: roles, permissions, disable, reset, delete, change password, sign-u
   const sup = await register('Sup');
   const adm = await register('Adm');
   const usr = await register('Usr');
-  await pool.query(`UPDATE users SET role = 'SUPER_ADMIN' WHERE id = $1`, [sup.id]);
+  await setRole(sup.id, 'SUPER_ADMIN');
+  const [ADMIN, SENDER, SUPER] = [await roleId('ADMIN'), await roleId('SENDER'), await roleId('SUPER_ADMIN')];
 
-  // Regular user is locked out of admin APIs
+  // New accounts are Senders; a Sender is locked out of admin APIs
   as(usr);
+  let r = await api('/api/auth/me');
+  assert.equal(r.body.user.role.key, 'SENDER');
+  assert.ok(r.body.user.permissions.includes('documents.create'));
   assert.equal((await api('/api/admin/users')).status, 403);
   assert.equal((await api('/api/admin/stats')).status, 403);
 
-  // Super admin promotes Adm to ADMIN; role shows in /me
+  // Super admin promotes Adm to Admin; role shows in /me
   as(sup);
-  let r = await api(`/api/admin/users/${adm.id}`, { method: 'PATCH', body: { role: 'ADMIN' } });
+  r = await api(`/api/admin/users/${adm.id}`, { method: 'PATCH', body: { roleId: ADMIN } });
   assert.equal(r.status, 200, JSON.stringify(r.body));
-  assert.equal(r.body.user.role, 'ADMIN');
+  assert.equal(r.body.user.role.key, 'ADMIN');
   as(adm);
-  assert.equal((await api('/api/auth/me')).body.user.role, 'ADMIN');
+  assert.equal((await api('/api/auth/me')).body.user.role.key, 'ADMIN');
   r = await api('/api/admin/users?q=' + stamp);
   assert.equal(r.status, 200);
   assert.ok(r.body.users.length >= 3);
+  r = await api('/api/admin/roles');
+  assert.equal(r.body.roles.find((x) => x.key === 'SUPER_ADMIN').assignable, false);
+  assert.equal(r.body.roles.find((x) => x.key === 'SENDER').assignable, true);
 
-  // Admin limits
-  assert.equal((await api('/api/admin/users', { method: 'POST', body: { name: 'X', email: `x+${stamp}@example.com`, password: 'password123', role: 'ADMIN' } })).status, 403);
+  // Admin limits: can't create or promote to Super admin, manage the Super admin, delete accounts, or change self
+  assert.equal((await api('/api/admin/users', { method: 'POST', body: { name: 'X', email: `x+${stamp}@example.com`, password: 'password123', roleId: SUPER } })).status, 403);
   assert.equal((await api(`/api/admin/users/${sup.id}`, { method: 'PATCH', body: { disabled: true } })).status, 403);
-  assert.equal((await api(`/api/admin/users/${usr.id}`, { method: 'PATCH', body: { role: 'ADMIN' } })).status, 403);
+  assert.equal((await api(`/api/admin/users/${usr.id}`, { method: 'PATCH', body: { roleId: SUPER } })).status, 403);
   assert.equal((await api(`/api/admin/users/${usr.id}`, { method: 'DELETE' })).status, 403);
   assert.equal((await api(`/api/admin/users/${adm.id}`, { method: 'PATCH', body: { disabled: true } })).status, 403); // self
 
-  // Admin creates a regular user who can log in
-  r = await api('/api/admin/users', { method: 'POST', body: { name: 'New', email: `new+${stamp}@example.com`, password: 'temporary1' } });
-  assert.equal(r.status, 201);
+  // Admin creates a user who can log in, and may give the Admin role (it's within their own)
+  r = await api('/api/admin/users', { method: 'POST', body: { name: 'New', email: `new+${stamp}@example.com`, password: 'temporary1', roleId: SENDER } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
   const created = { id: r.body.user.id, email: r.body.user.email };
   assert.equal((await relogin(created, 'temporary1')).status, 200);
 
-  // Disable: existing session dies, login refused, forgot-password ignored
+  // Disable: existing session dies, login refused
   as(adm);
   r = await api(`/api/admin/users/${usr.id}`, { method: 'PATCH', body: { disabled: true } });
   assert.equal(r.body.user.disabled, true);
@@ -407,7 +418,7 @@ test('admin: roles, permissions, disable, reset, delete, change password, sign-u
 
   // Super admin: cannot change self; can delete a user and their documents
   as(sup);
-  assert.equal((await api(`/api/admin/users/${sup.id}`, { method: 'PATCH', body: { role: 'USER' } })).status, 403);
+  assert.equal((await api(`/api/admin/users/${sup.id}`, { method: 'PATCH', body: { roleId: SENDER } })).status, 403);
   assert.equal((await api(`/api/admin/users/${sup.id}`, { method: 'DELETE' })).status, 403);
   await relogin(usr, 'another123');
   as(usr);
@@ -434,7 +445,7 @@ test('admin: roles, permissions, disable, reset, delete, change password, sign-u
   await pool.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[sup.id, adm.id, created.id]]);
 });
 
-test('super admin: read-only access to any document, activity feed', async () => {
+test('organisation-wide access: admins and auditors open any document, activity feed', async () => {
   const stamp = Date.now();
   const reg = async (name) => {
     cookie = '';
@@ -443,9 +454,11 @@ test('super admin: read-only access to any document, activity feed', async () =>
   };
   const owner = await reg('DocOwner');
   const adm = await reg('PlainAdmin');
+  const aud = await reg('Auditor');
   const sup = await reg('Root');
-  await pool.query(`UPDATE users SET role = 'SUPER_ADMIN' WHERE id = $1`, [sup.id]);
-  await pool.query(`UPDATE users SET role = 'ADMIN' WHERE id = $1`, [adm.id]);
+  await setRole(sup.id, 'SUPER_ADMIN');
+  await setRole(adm.id, 'ADMIN');
+  await setRole(aud.id, 'AUDITOR');
 
   // Owner creates and sends a document
   cookie = owner.cookie;
@@ -461,34 +474,51 @@ test('super admin: read-only access to any document, activity feed', async () =>
   });
   const sent = await api(`/api/documents/${docId}/send`, { method: 'POST' });
   assert.ok(sent.body.recipients[0].link, 'owner sees links');
+  assert.equal(sent.body.access.isOwner, true);
 
-  // Plain admin cannot open it
+  // Admin can open and download it (view only): no signing links, can't void, delete or replace links
   cookie = adm.cookie;
-  assert.equal((await api(`/api/documents/${docId}`)).status, 404);
-  assert.equal((await api('/api/admin/activity')).status, 403);
-
-  // Super admin can read it (no signing links), file and audit, but cannot change it
-  cookie = sup.cookie;
   let r = await api(`/api/documents/${docId}`);
   assert.equal(r.status, 200);
-  assert.equal(r.body.access, 'read-only');
+  assert.equal(r.body.access.level, 'view');
+  assert.equal(r.body.access.via, 'org');
   assert.equal(r.body.owner.email, owner.email);
   assert.equal(r.body.recipients[0].link, null);
+  assert.equal(r.body.access.can.void, false);
   assert.equal((await api(`/api/documents/${docId}/file?download=1`, { raw: true })).status, 200);
   assert.equal((await api(`/api/documents/${docId}/audit`)).status, 200);
-  assert.equal((await api(`/api/documents/${docId}/void`, { method: 'POST', body: {} })).status, 404);
-  assert.equal((await api(`/api/documents/${docId}`, { method: 'DELETE' })).status, 404);
-  assert.equal((await api(`/api/documents/${docId}/recipients/${r.body.recipients[0].id}/regenerate-link`, { method: 'POST' })).status, 404);
-  // Own document list is unaffected
-  assert.ok(!(await api('/api/documents')).body.documents.some((d) => d.id === docId));
+  assert.equal((await api(`/api/documents/${docId}/void`, { method: 'POST', body: {} })).status, 403);
+  assert.equal((await api(`/api/documents/${docId}`, { method: 'DELETE' })).status, 403);
+  assert.equal((await api(`/api/documents/${docId}/recipients/${r.body.recipients[0].id}/regenerate-link`, { method: 'POST' })).status, 403);
+  assert.equal((await api('/api/admin/activity')).status, 403); // Admins don't get the activity feed
+  // It shows in their list, but not as theirs
+  const listed = (await api('/api/documents')).body.documents.find((d) => d.id === docId);
+  assert.equal(listed.isOwner, false);
+  assert.equal(listed.access, 'view');
 
-  // Activity feed has document events, account events and the super admin's access
+  // Auditor: read and download everything, see activity, create nothing
+  cookie = aud.cookie;
+  assert.equal((await api(`/api/documents/${docId}`)).status, 200);
+  assert.equal((await api('/api/admin/activity?limit=1')).status, 200);
+  assert.equal((await api('/api/admin/users')).status, 403);
+  const fd2 = new FormData();
+  fd2.append('file', new Blob([await src.save()], { type: 'application/pdf' }), 'x.pdf');
+  assert.equal((await api('/api/documents', { method: 'POST', body: fd2 })).status, 403);
+  assert.equal((await api('/api/contacts')).status, 403);
+
+  // Super admin manages every document
+  cookie = sup.cookie;
+  r = await api(`/api/documents/${docId}`);
+  assert.equal(r.body.access.level, 'manage');
+  assert.ok(r.body.recipients[0].link);
+
+  // Activity feed has document events, account events and organisation-wide access
   r = await api(`/api/admin/activity?q=${encodeURIComponent('Private contract')}`);
   const actions = r.body.events.map((e) => e.action);
   assert.ok(actions.includes('Document uploaded'));
   assert.ok(actions.includes('Signing links created'));
-  assert.ok(actions.includes('Super admin viewed document'));
-  assert.ok(actions.includes('Super admin downloaded document'));
+  assert.ok(actions.includes('Viewed document (organisation access)'));
+  assert.ok(actions.includes('Downloaded document (organisation access)'));
   r = await api(`/api/admin/activity?source=account&q=${stamp}`);
   assert.ok(r.body.events.every((e) => e.source === 'account'));
   assert.ok(r.body.events.some((e) => e.action === 'Account created (sign-up)'));
@@ -503,7 +533,183 @@ test('super admin: read-only access to any document, activity feed', async () =>
   assert.equal(r.body.events.length, 2);
   assert.equal(r.body.nextOffset, 2);
 
-  await pool.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[sup.id, adm.id]]);
+  await pool.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[sup.id, adm.id, aud.id]]);
+});
+
+test('roles and sharing: viewers, template senders, teams, managers, custom roles, no escalation', async () => {
+  const stamp = Date.now();
+  const reg = async (name, key) => {
+    cookie = '';
+    const r = await api('/api/auth/register', { method: 'POST', body: { name, email: `${name.toLowerCase()}+${stamp}@example.com`, password: 'password123' } });
+    assert.equal(r.status, 201);
+    if (key) await setRole(r.body.user.id, key);
+    return { id: r.body.user.id, email: r.body.user.email, cookie };
+  };
+  const owner = await reg('Shareowner');          // Sender
+  const editor = await reg('Shareeditor');        // Sender, gets Edit
+  const viewer = await reg('Shareviewer', 'VIEWER');
+  const tsender = await reg('Tplsender', 'TEMPLATE_SENDER');
+  const manager = await reg('Teammanager', 'MANAGER');
+  const admin = await reg('Rbacadmin', 'ADMIN');
+  const as = (u) => { cookie = u.cookie; };
+  const src = await PDFDocument.create();
+  src.addPage();
+  const pdf = await src.save();
+  const upload = async () => {
+    const fd = new FormData();
+    fd.append('file', new Blob([pdf], { type: 'application/pdf' }), 'Shared.pdf');
+    return api('/api/documents', { method: 'POST', body: fd });
+  };
+  const setup = (id) => api(`/api/documents/${id}/setup`, { method: 'PUT', body: {
+    title: 'Shared', signingOrder: false, recipients: [{ key: 'a', name: 'A', email: `a+${stamp}@example.com` }],
+    fields: [{ recipientKey: 'a', type: 'SIGNATURE', page: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.1 }] } });
+
+  // A team with the manager and the viewer; an admin creates it
+  as(admin);
+  let r = await api('/api/admin/teams', { method: 'POST', body: { name: `Sales ${stamp}` } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const team = r.body.team.id;
+  r = await api(`/api/admin/teams/${team}/members`, { method: 'PUT', body: { userIds: [manager.id, viewer.id] } });
+  assert.equal(r.body.team.members.length, 2);
+
+  // Viewer can't create anything
+  as(viewer);
+  assert.equal((await upload()).status, 403);
+  // The viewer is in exactly one team, but has no documents yet
+  assert.equal((await api('/api/documents')).body.documents.length, 0);
+
+  // Owner: a draft others can't see yet
+  as(owner);
+  const docId = (await upload()).body.document.id;
+  assert.equal((await setup(docId)).status, 200);
+  for (const u of [editor, viewer, manager]) {
+    as(u);
+    assert.equal((await api(`/api/documents/${docId}`)).status, 404, 'not visible before sharing');
+  }
+
+  // Share: editor Edit, viewer Manage (capped by the Viewer role), team on the document
+  as(owner);
+  assert.equal((await api('/api/directory')).status, 200);
+  r = await api(`/api/documents/${docId}/access`, { method: 'PUT', body: {
+    teamId: team, shares: [{ userId: editor.id, level: 'edit' }, { userId: viewer.id, level: 'manage' }] } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.team.id, team);
+  assert.equal(r.body.shares.length, 2);
+  assert.equal((await api(`/api/documents/${docId}/access`, { method: 'PUT', body: { teamId: null, shares: [{ userId: owner.id, level: 'view' }] } })).status, 400);
+  assert.ok((await api(`/api/documents/${docId}/audit`)).body.events.some((e) => e.action === 'Access changed'));
+
+  // Editor (Edit share) can change the draft and send, but not void, delete or re-share
+  as(editor);
+  r = await api(`/api/documents/${docId}`);
+  assert.equal(r.body.access.level, 'edit');
+  assert.deepEqual([r.body.access.can.edit, r.body.access.can.share, r.body.access.can.delete], [true, false, false]);
+  assert.equal((await setup(docId)).status, 200);
+  assert.equal((await api(`/api/documents/${docId}/access`, { method: 'PUT', body: { teamId: null, shares: [] } })).status, 403);
+  r = await api(`/api/documents/${docId}/send`, { method: 'POST' });
+  assert.equal(r.status, 200);
+  assert.ok(r.body.recipients[0].link, 'people who can send see the links');
+  assert.equal((await api(`/api/documents/${docId}/void`, { method: 'POST', body: {} })).status, 403);
+  assert.ok((await api('/api/documents')).body.documents.find((d) => d.id === docId).sharedWithMe);
+  // The signer's contact went into the owner's book, not the editor's
+  assert.equal((await api('/api/contacts')).body.contacts.length, 0);
+
+  // Viewer: Manage share, but the role only allows viewing and downloading
+  as(viewer);
+  r = await api(`/api/documents/${docId}`);
+  assert.equal(r.body.access.level, 'manage');
+  assert.deepEqual(Object.entries(r.body.access.can).filter(([, v]) => v).map(([k]) => k).sort(), ['download', 'view']);
+  assert.equal(r.body.recipients[0].link, null);
+  assert.equal((await api(`/api/documents/${docId}/void`, { method: 'POST', body: {} })).status, 403);
+  assert.equal((await api(`/api/documents/${docId}/file?download=1`, { raw: true })).status, 200);
+
+  // Manager: sees the team's document and can manage it (void) without a share
+  as(manager);
+  r = await api(`/api/documents/${docId}`);
+  assert.equal(r.body.access.via, 'team');
+  assert.equal(r.body.access.level, 'manage');
+  assert.ok((await api('/api/documents')).body.documents.find((d) => d.id === docId).inMyTeam);
+  // A manager's own new document goes to their (only) team automatically
+  const mDoc = (await upload()).body;
+  assert.equal(mDoc.team.id, team);
+  assert.equal((await api(`/api/documents/${docId}/void`, { method: 'POST', body: {} })).status, 200);
+
+  // Templates: owner shares one with the template sender (Use) and the editor (Edit)
+  as(owner);
+  let fdT = new FormData();
+  fdT.append('file', new Blob([pdf], { type: 'application/pdf' }), 'Tpl.pdf');
+  r = await api('/api/templates', { method: 'POST', body: fdT });
+  const tid = r.body.template.id;
+  const roleKey = r.body.roles[0].id;
+  const tsetup = (over = {}) => ({ title: 'Tpl', signingOrder: false, shared: false,
+    roles: [{ key: roleKey, name: 'Client' }], fields: [{ roleKey, type: 'SIGNATURE', page: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.1 }], ...over });
+  assert.equal((await api(`/api/templates/${tid}/setup`, { method: 'PUT', body: tsetup() })).status, 200);
+  as(tsender);
+  assert.equal((await api(`/api/templates/${tid}`)).status, 404);
+  as(owner);
+  r = await api(`/api/templates/${tid}/access`, { method: 'PUT', body: { everyone: false, shares: [{ userId: tsender.id, level: 'use' }, { userId: editor.id, level: 'edit' }] } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  // Template sender: uses it and sends, but can't upload, edit the template, duplicate it or edit the draft
+  as(tsender);
+  fdT = new FormData();
+  fdT.append('file', new Blob([pdf], { type: 'application/pdf' }), 'x.pdf');
+  assert.equal((await api('/api/documents', { method: 'POST', body: fdT })).status, 403);
+  r = await api('/api/templates');
+  assert.equal(r.body.templates.find((t) => t.id === tid).access.can.use, true);
+  assert.equal((await api(`/api/templates/${tid}/setup`, { method: 'PUT', body: tsetup() })).status, 403);
+  assert.equal((await api(`/api/templates/${tid}/duplicate`, { method: 'POST' })).status, 403);
+  r = await api(`/api/templates/${tid}/use`, { method: 'POST', body: { send: false, signers: [{ roleId: roleKey, name: 'Cara Client' }] } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const draft = r.body.document.id;
+  assert.equal((await api(`/api/documents/${draft}/setup`, { method: 'PUT', body: { title: 'x', signingOrder: false, recipients: [], fields: [] } })).status, 403);
+  assert.equal((await api(`/api/documents/${draft}/send`, { method: 'POST' })).status, 200);
+
+  // Editor (Edit on the template) changes it but can't change its sharing
+  as(editor);
+  assert.equal((await api(`/api/templates/${tid}/setup`, { method: 'PUT', body: tsetup({ title: 'Tpl v2' }) })).status, 200);
+  assert.equal((await api(`/api/templates/${tid}/setup`, { method: 'PUT', body: tsetup({ shared: true }) })).status, 403);
+  assert.equal((await api(`/api/templates/${tid}`, { method: 'DELETE' })).status, 403);
+
+  // Custom roles: an admin makes one within their own permissions, not beyond
+  as(admin);
+  r = await api('/api/admin/roles', { method: 'POST', body: { name: `Reviewer ${stamp}`, permissions: ['documents.download', 'team_documents.view', 'activity.view_all'] } });
+  assert.equal(r.status, 403, 'activity.view_all is not an Admin permission');
+  r = await api('/api/admin/roles', { method: 'POST', body: { name: `Reviewer ${stamp}`, description: 'Read-only', permissions: ['documents.download', 'team_documents.view'] } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const custom = r.body.role.id;
+  assert.equal((await api('/api/admin/roles', { method: 'POST', body: { name: `reviewer ${stamp}`, permissions: [] } })).status, 409);
+  assert.equal((await api(`/api/admin/roles/${await roleId('VIEWER')}`, { method: 'PATCH', body: { name: 'V', permissions: [] } })).status, 403);
+  r = await api(`/api/admin/users/${editor.id}`, { method: 'PATCH', body: { roleId: custom } });
+  assert.equal(r.status, 200);
+  as(editor);
+  assert.deepEqual((await api('/api/auth/me')).body.user.permissions.sort(), ['documents.download', 'team_documents.view']);
+  assert.equal((await setup(mDoc.document.id)).status, 404);
+  // Changing the role changes their access straight away
+  as(admin);
+  r = await api(`/api/admin/roles/${custom}`, { method: 'PATCH', body: { name: `Reviewer ${stamp}`, permissions: ['documents.download', 'team_documents.view', 'documents.create'] } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.role.userCount, 1);
+  as(editor);
+  assert.equal((await upload()).status, 201);
+  // A role in use can only be deleted by moving its users
+  as(admin);
+  assert.equal((await api(`/api/admin/roles/${custom}`, { method: 'DELETE' })).status, 409);
+  assert.equal((await api(`/api/admin/roles/${custom}?moveTo=${await roleId('SENDER')}`, { method: 'DELETE' })).status, 204);
+  as(editor);
+  assert.equal((await api('/api/auth/me')).body.user.role.key, 'SENDER');
+
+  // Deleting a user can hand their documents and templates to someone else
+  const sup = await reg('Rbacroot', 'SUPER_ADMIN');
+  as(sup);
+  r = await api(`/api/admin/users/${owner.id}?transferTo=${editor.id}`, { method: 'DELETE' });
+  assert.equal(r.status, 204);
+  as(editor);
+  r = await api(`/api/documents/${docId}`);
+  assert.equal(r.body.access.isOwner, true);
+  assert.equal((await api(`/api/templates/${tid}`)).body.template.isOwner, true);
+
+  await pool.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[sup.id, admin.id]]);
+  await pool.query('DELETE FROM teams WHERE id = $1', [team]);
 });
 
 test('contacts: CRUD, dedup, import, export, linking signers', async () => {
@@ -912,4 +1118,155 @@ test('saved signer details: filled in on the next document, updated only when th
   assert.equal((await api('/api/sign/' + d4.token, { auth: false })).body.saved.SIGNATURE, undefined);
   contacts = (await api('/api/contacts')).body.contacts;
   assert.equal(contacts.find((c) => c.id === contact.id).savedDetailCount, 0);
+});
+
+test('employees: register, CNIC rules, permissions, agreements linked to the employee', async () => {
+  const stamp = Date.now();
+  const reg = async (name, key) => {
+    cookie = '';
+    const r = await api('/api/auth/register', { method: 'POST', body: { name, email: `${name.toLowerCase()}+${stamp}@example.com`, password: 'password123' } });
+    assert.equal(r.status, 201);
+    if (key) await setRole(r.body.user.id, key);
+    return { id: r.body.user.id, cookie };
+  };
+  const sender = await reg('Empsender');
+  const manager = await reg('Empmanager', 'MANAGER');
+  const auditor = await reg('Empauditor', 'AUDITOR');
+  const as = (u) => { cookie = u.cookie; };
+
+  as(sender);
+  assert.equal((await api('/api/employees')).status, 403);
+
+  as(manager);
+  const digits = String(stamp).slice(-13).padStart(13, '7');
+  const code = `E-${stamp}`;
+  let r = await api('/api/employees', { method: 'POST', body: { employeeCode: code, fullName: 'Ayesha Khan', fatherName: 'Imran Khan', cnic: digits, email: `Ayesha+${stamp}@Example.com` } });
+  assert.equal(r.status, 201);
+  const emp = r.body.employee;
+  assert.equal(emp.cnic, `${digits.slice(0, 5)}-${digits.slice(5, 12)}-${digits.slice(12)}`);
+  assert.ok(Number.isInteger(emp.number));
+  assert.equal(emp.email, `ayesha+${stamp}@example.com`);
+  r = await api('/api/employees', { method: 'POST', body: { employeeCode: `${code}e`, fullName: 'X', cnic: '3333333333333', email: `AYESHA+${stamp}@example.com` } });
+  assert.equal(r.status, 409);
+  assert.match(r.body.error, /email/);
+  assert.equal((await api('/api/employees', { method: 'POST', body: { employeeCode: `${code}d`, fullName: 'X', cnic: '2222222222222', email: 'not-an-email' } })).status, 400);
+  assert.equal((await api('/api/employees', { method: 'POST', body: { employeeCode: code.toLowerCase(), fullName: 'X', cnic: '1111111111111' } })).status, 409);
+  assert.equal((await api('/api/employees', { method: 'POST', body: { employeeCode: `${code}b`, fullName: 'X', cnic: emp.cnic } })).status, 409);
+  assert.equal((await api('/api/employees', { method: 'POST', body: { employeeCode: `${code}c`, fullName: 'X', cnic: '12345' } })).status, 400);
+
+  // Upload an agreement for the employee: linked, with the employee as the signer.
+  const src = await PDFDocument.create();
+  src.addPage();
+  const pdf = await src.save();
+  const fd = () => {
+    const f = new FormData();
+    f.append('file', new Blob([pdf], { type: 'application/pdf' }), 'Agreement.pdf');
+    f.append('employeeId', emp.id);
+    return f;
+  };
+  r = await api('/api/documents', { method: 'POST', body: fd() });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.employee.id, emp.id);
+  assert.equal(r.body.document.typeId, (await api('/api/document-types')).body.types.find((t) => t.key === 'EMPLOYEE_AGREEMENT').id);
+  assert.deepEqual(r.body.recipients.map((x) => [x.name, x.email]), [['Ayesha Khan', `ayesha+${stamp}@example.com`]]);
+  const docId = r.body.document.id;
+
+  r = await api(`/api/employees?q=${encodeURIComponent(emp.cnic)}`);
+  assert.equal(r.body.employees.length, 1);
+  assert.deepEqual(r.body.employees[0].documents.map((d) => [d.id, d.status]), [[docId, 'DRAFT']]);
+
+  // Read-only roles see the list but can't change it or upload agreements.
+  as(auditor);
+  assert.equal((await api('/api/employees')).status, 200);
+  assert.equal((await api(`/api/employees/${emp.id}`, { method: 'PATCH', body: { employeeCode: code, fullName: 'Y', cnic: emp.cnic } })).status, 403);
+  as(sender);
+  assert.equal((await api('/api/documents', { method: 'POST', body: fd() })).status, 403);
+
+  // Deleting the employee keeps their documents.
+  as(manager);
+  r = await api(`/api/employees/${emp.id}`, { method: 'PATCH', body: { employeeCode: code, fullName: 'Ayesha K.', fatherName: '', cnic: emp.cnic, email: '' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.employee.fatherName, null);
+  assert.equal(r.body.employee.email, null);
+  assert.equal((await api(`/api/employees/${emp.id}`, { method: 'DELETE' })).status, 200);
+  r = await api(`/api/documents/${docId}`);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.employee, null);
+});
+
+test('document types: built-ins, add missing ones, templates pass them on, change later', async () => {
+  const stamp = Date.now();
+  const reg = async (name, key) => {
+    cookie = '';
+    const r = await api('/api/auth/register', { method: 'POST', body: { name, email: `${name.toLowerCase()}+${stamp}@example.com`, password: 'password123' } });
+    assert.equal(r.status, 201);
+    if (key) await setRole(r.body.user.id, key);
+    return { id: r.body.user.id, cookie };
+  };
+  const sender = await reg('Typesender');
+  const viewer = await reg('Typeviewer', 'VIEWER');
+  const admin = await reg('Typeadmin', 'ADMIN');
+  const as = (u) => { cookie = u.cookie; };
+
+  as(sender);
+  let r = await api('/api/document-types');
+  assert.equal(r.status, 200);
+  const agreement = r.body.types.find((t) => t.key === 'EMPLOYEE_AGREEMENT');
+  assert.equal(agreement.name, 'Employee Agreement');
+
+  // Add a missing type; adding the same name again (any case) returns the existing one.
+  const typeName = `Lease ${stamp}`;
+  r = await api('/api/document-types', { method: 'POST', body: { name: typeName } });
+  assert.equal(r.status, 201);
+  const lease = r.body.type;
+  r = await api('/api/document-types', { method: 'POST', body: { name: typeName.toUpperCase() } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.type.id, lease.id);
+  assert.equal(r.body.existed, true);
+  assert.equal((await api(`/api/document-types/${lease.id}`, { method: 'PATCH', body: { name: 'X' } })).status, 403);
+  as(viewer);
+  assert.equal((await api('/api/document-types', { method: 'POST', body: { name: `Other ${stamp}` } })).status, 403);
+
+  // A template ("document") with a type; signing requests made from it get the same type.
+  as(sender);
+  const src = await PDFDocument.create();
+  src.addPage();
+  const pdf = await src.save();
+  const fd = new FormData();
+  fd.append('file', new Blob([pdf], { type: 'application/pdf' }), 'Lease.pdf');
+  fd.append('typeId', lease.id);
+  r = await api('/api/templates', { method: 'POST', body: fd });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.template.typeId, lease.id);
+  const tid = r.body.template.id;
+  const roleId = r.body.roles[0].id;
+  r = await api(`/api/templates/${tid}/setup`, { method: 'PUT', body: {
+    title: 'Lease', signingOrder: false, shared: false, typeId: agreement.id,
+    roles: [{ key: roleId, name: 'Tenant' }],
+    fields: [{ roleKey: roleId, type: 'SIGNATURE', page: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.05 }],
+  } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.template.typeId, agreement.id);
+  r = await api(`/api/templates/${tid}/use`, { method: 'POST', body: { send: false, signers: [{ roleId, name: 'Tom Tenant' }] } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const docId = r.body.document.id;
+  assert.equal((await api(`/api/documents/${docId}`)).body.document.typeId, agreement.id);
+
+  // Change it later, or clear it; unknown types are refused.
+  r = await api(`/api/documents/${docId}/type`, { method: 'PUT', body: { typeId: lease.id } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.document.typeId, lease.id);
+  assert.equal((await api(`/api/documents/${docId}/type`, { method: 'PUT', body: { typeId: '00000000-0000-4000-8000-000000000000' } })).status, 400);
+  as(viewer);
+  assert.equal((await api(`/api/documents/${docId}/type`, { method: 'PUT', body: { typeId: null } })).status, 404);
+
+  // Admins rename and delete types; items keep existing without one.
+  as(admin);
+  r = await api(`/api/document-types/${lease.id}`, { method: 'PATCH', body: { name: `${typeName} renamed` } });
+  assert.equal(r.status, 200);
+  assert.equal((await api(`/api/document-types/${lease.id}`, { method: 'PATCH', body: { name: 'employee agreement' } })).status, 409);
+  assert.equal((await api(`/api/document-types/${lease.id}`, { method: 'DELETE' })).status, 200);
+  as(sender);
+  r = await api(`/api/documents/${docId}`);
+  assert.equal(r.body.document.typeId, null);
 });

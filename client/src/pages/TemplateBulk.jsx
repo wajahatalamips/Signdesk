@@ -134,11 +134,11 @@ export default function TemplateBulk() {
     ]));
     return (
       <div className="page">
-        <Link to="/templates" className="small">← Templates</Link>
+        <Link to="/templates" className="small">← Documents</Link>
         <div className="page-head">
           <div>
-            <h1>Bulk send: {result.created} document{result.created === 1 ? '' : 's'} created</h1>
-            <p className="muted">Each document has its own signing links. You can also find them later on each document's page under <Link to="/">Documents</Link>.</p>
+            <h1>Bulk send: {result.created} signing request{result.created === 1 ? '' : 's'} created</h1>
+            <p className="muted">Each signing request has its own links. You can also find them later under <Link to="/">Signing requests</Link>.</p>
           </div>
           <div className="row gap">
             <button type="button" className="btn" onClick={exportResults}>Download links (CSV)</button>
@@ -175,7 +175,7 @@ export default function TemplateBulk() {
 
   return (
     <div className="page">
-      <Link to="/templates" className="small">← Templates</Link>
+      <Link to="/templates" className="small">← Documents</Link>
       <div className="page-head">
         <div>
           <h1>Bulk send: {tpl.template.title}</h1>
@@ -190,7 +190,7 @@ export default function TemplateBulk() {
 
       {error && <div className="alert error">{error}</div>}
       {notice && <div className="alert">{notice}</div>}
-      {emptyRoles.length > 0 && <div className="alert error">{emptyRoles.map((r) => r.name).join(', ')} has no fields in this template. Edit the template first.</div>}
+      {emptyRoles.length > 0 && <div className="alert error">{emptyRoles.map((r) => r.name).join(', ')} has no fields in this document. Edit the document first.</div>}
 
       {roles.length > 1 && (
         <div className="card bulk-fixed">

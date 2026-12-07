@@ -4,6 +4,9 @@ import { api } from './api.js';
 
 const AuthContext = createContext(null);
 
+// Permissions that open the Admin page (same list as the server).
+export const ADMIN_PAGE_PERMISSIONS = ['users.manage', 'teams.manage', 'roles.manage', 'activity.view_all', 'documents.view_all', 'document_types.manage'];
+
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(undefined); // undefined = loading, null = signed out
   const [appName, setAppName] = useState('SignDesk');
@@ -31,8 +34,16 @@ export function AuthProvider({ children }) {
     setUser(null);
   }, []);
 
+  // What the user's role allows. The server checks every action again; this only decides what to show.
+  const can = useCallback((perm) => !!user?.permissions?.includes(perm), [user]);
+  const canAny = useCallback((...perms) => perms.some((p) => user?.permissions?.includes(p)), [user]);
+
   return (
-    <AuthContext.Provider value={{ user, setUser, login, register, logout, appName, allowSignup, isAdmin: user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN', isSuperAdmin: user?.role === 'SUPER_ADMIN' }}>
+    <AuthContext.Provider value={{
+      user, setUser, login, register, logout, appName, allowSignup, can, canAny,
+      isAdmin: canAny(...ADMIN_PAGE_PERMISSIONS),
+      isSuperAdmin: user?.role?.key === 'SUPER_ADMIN',
+    }}>
       {children}
     </AuthContext.Provider>
   );

@@ -3,20 +3,25 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { query, tx } from '../db.js';
-import { requireAuth } from '../auth.js';
+import { requireAuth, requirePermission } from '../auth.js';
+import {
+  can, templateLevel, templateCapabilities, TPL_LEVEL_NAME, TEMPLATE_LEVEL_SQL, documentAccess,
+} from '../services/permissions.js';
 import { logActivity } from '../services/activity.js';
+import { resolveTypeId } from './documentTypes.js';
 import { parse, badRequest, notFound, forbidden } from '../http.js';
 import { logEvent } from '../services/audit.js';
 import { inspectPdf } from '../services/pdf.js';
 import { saveFile, readFile, deleteFile, sha256 } from '../services/storage.js';
 import { loadDocument, loadRecipients, loadFields, signingLink } from '../services/documents.js';
-import { pdfUpload, resolveContact, FIELD_TYPES } from './documents.js';
+import { pdfUpload, resolveContact, FIELD_TYPES, teamFor, shareSchema, validateShares, accessList } from './documents.js';
 
 /*
  * Templates: a PDF plus fields assigned to roles ("Tenant", "Landlord", ...).
  * A template is never changed by using it: "use" copies the PDF and fields into a new,
- * independent document. Shared templates can be used (and duplicated) by every user,
- * but only the owner can edit or delete them.
+ * independent document.
+ * Access: the owner manages it; others get Use / Edit / Manage through shares (to them or their
+ * teams), and "shared" makes it usable by everyone. Every action also needs the right permission.
  */
 
 export const templatesRouter = Router();
@@ -31,17 +36,17 @@ async function loadTemplate(id) {
   return rows[0] ?? null;
 }
 
-/** A template the user may use: their own, or one shared by someone else. */
-async function usableTemplate(req) {
+/**
+ * Load a template and check access: `level` 1 use, 2 edit, 3 manage, and the permission `perm`.
+ * Templates the user can't see don't exist for them (404).
+ */
+async function accessTemplate(req, { level = 1, perm } = {}) {
   const t = await loadTemplate(parse(uuid, req.params.id));
-  if (!t || (t.owner_id !== req.user.id && !t.shared)) throw notFound('Template not found');
-  return t;
-}
-
-/** A template the user may change: their own only. */
-async function ownTemplate(req) {
-  const t = await usableTemplate(req);
-  if (t.owner_id !== req.user.id) throw forbidden('Only the owner can change this template. Duplicate it to make your own copy.');
+  if (!t) throw notFound('Template not found');
+  t.level = await templateLevel(req.user, t);
+  if (t.level < 1) throw notFound('Template not found');
+  if (t.level < level) throw forbidden(level >= 3 ? 'Only people who manage this template can do this' : "You can use this template but not change it. Duplicate it to make your own copy.");
+  if (perm && !can(req.user, perm)) throw forbidden("Your role doesn't allow this");
   return t;
 }
 
@@ -51,12 +56,14 @@ const loadTemplateFields = (id, c = { query }) =>
   c.query('SELECT * FROM template_fields WHERE template_id = $1 ORDER BY page, y, x', [id]).then((r) => r.rows);
 
 const publicTemplate = (t, viewer, extra = {}) => ({
+  access: { level: TPL_LEVEL_NAME[t.level ?? 0], can: templateCapabilities(viewer, t.level ?? 0) },
   id: t.id,
   title: t.title,
   description: t.description,
   pageCount: t.page_count,
   signingOrder: t.signing_order,
   shared: t.shared,
+  typeId: t.type_id ?? null,
   useCount: t.use_count,
   isOwner: t.owner_id === viewer.id,
   createdAt: t.created_at,
@@ -98,13 +105,16 @@ async function readPdfUpload(req) {
 
 templatesRouter.get('/', async (req, res) => {
   const { rows } = await query(
-    `SELECT t.*, u.name AS owner_name,
-            (SELECT count(*)::int FROM template_roles r WHERE r.template_id = t.id) AS role_count,
-            (SELECT count(*)::int FROM template_fields f WHERE f.template_id = t.id) AS field_count
-       FROM templates t JOIN users u ON u.id = t.owner_id
-      WHERE t.owner_id = $1 OR (t.shared AND u.disabled_at IS NULL)
-      ORDER BY t.updated_at DESC`,
-    [req.user.id],
+    `SELECT * FROM (
+       SELECT t.*, u.name AS owner_name, u.disabled_at AS owner_disabled_at, ${TEMPLATE_LEVEL_SQL} AS level,
+              (SELECT count(*)::int FROM template_roles r WHERE r.template_id = t.id) AS role_count,
+              (SELECT count(*)::int FROM template_fields f WHERE f.template_id = t.id) AS field_count
+         FROM templates t JOIN users u ON u.id = t.owner_id
+     ) x
+     -- A disabled owner's templates disappear for everyone else (as before), unless shared to them directly.
+     WHERE x.level > 0 AND (x.owner_id = $1 OR x.owner_disabled_at IS NULL OR NOT x.shared OR x.level > 1)
+     ORDER BY x.updated_at DESC`,
+    [req.user.id, req.user.team_ids],
   );
   res.json({
     templates: rows.map((t) => publicTemplate(t, req.user, {
@@ -113,31 +123,35 @@ templatesRouter.get('/', async (req, res) => {
   });
 });
 
-templatesRouter.post('/', pdfUpload.single('file'), async (req, res) => {
+templatesRouter.post('/', requirePermission('templates.create'), pdfUpload.single('file'), async (req, res) => {
   const { buf, pageCount } = await readPdfUpload(req);
   const title = String(req.body.title || req.file.originalname || 'Untitled').replace(/\.pdf$/i, '').slice(0, 200) || 'Untitled';
+  const typeId = await resolveTypeId(req.body.typeId);
   const rel = await saveFile('templates', 'pdf', buf);
   const { rows } = await query(
-    `INSERT INTO templates (owner_id, title, page_count, file, file_sha256) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-    [req.user.id, title, pageCount, rel, sha256(buf)],
+    `INSERT INTO templates (owner_id, title, page_count, file, file_sha256, type_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [req.user.id, title, pageCount, rel, sha256(buf), typeId ?? null],
   );
   // Start with one role so fields can be placed straight away.
   await query(`INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,'Signer 1',1,'#2563eb')`, [rows[0].id]);
   await logActivity({ user: req.user, action: 'Template created', req, target: { type: 'template', id: rows[0].id, label: title } });
+  rows[0].level = 3;
   res.status(201).json(await fullTemplate(rows[0], req.user));
 });
 
 /** Save one of your documents (any status) as a template: original PDF + field layout, signers become roles. */
-templatesRouter.post('/from-document/:docId', async (req, res) => {
+templatesRouter.post('/from-document/:docId', requirePermission('templates.create'), async (req, res) => {
   const doc = await loadDocument(parse(uuid, req.params.docId));
-  if (!doc || doc.owner_id !== req.user.id) throw notFound('Document not found');
+  const access = doc ? await documentAccess(req.user, doc) : { level: 0 };
+  if (access.level < 1) throw notFound('Document not found');
+  if (access.level < 2) throw forbidden('You need edit access to this document to save it as a template');
   const [recipients, fields, buf] = await Promise.all([loadRecipients(doc.id), loadFields(doc.id), readFile(doc.original_file)]);
   const rel = await saveFile('templates', 'pdf', buf);
   const t = await tx(async (c) => {
     const { rows } = await c.query(
-      `INSERT INTO templates (owner_id, title, page_count, file, file_sha256, signing_order)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [req.user.id, doc.title, doc.page_count, rel, doc.original_sha256, doc.signing_order],
+      `INSERT INTO templates (owner_id, title, page_count, file, file_sha256, signing_order, type_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [req.user.id, doc.title, doc.page_count, rel, doc.original_sha256, doc.signing_order, doc.type_id ?? null],
     );
     const roleByRecipient = new Map();
     for (const [i, r] of recipients.entries()) {
@@ -165,24 +179,25 @@ templatesRouter.post('/from-document/:docId', async (req, res) => {
     user: req.user, action: 'Template created from document', req,
     target: { type: 'template', id: t.id, label: t.title }, details: { documentId: doc.id },
   });
+  t.level = 3;
   res.status(201).json(await fullTemplate(t, req.user));
 });
 
 /* ---------------------------------------------------------------- read */
 
 templatesRouter.get('/:id', async (req, res) => {
-  res.json(await fullTemplate(await usableTemplate(req), req.user));
+  res.json(await fullTemplate(await accessTemplate(req), req.user));
 });
 
 templatesRouter.get('/:id/file', async (req, res) => {
-  const t = await usableTemplate(req);
+  const t = await accessTemplate(req);
   res.set('Content-Type', 'application/pdf');
   res.set('Cache-Control', 'private, no-store');
   res.set('Content-Disposition', `inline; filename="${t.title.replace(/[^\w.-]+/g, '_')}.pdf"`);
   res.send(await readFile(t.file));
 });
 
-/* ---------------------------------------------------------------- edit (owner only) */
+/* ---------------------------------------------------------------- edit (Edit access) */
 
 const frac = z.number().min(0).max(1);
 const setupSchema = z.object({
@@ -190,6 +205,7 @@ const setupSchema = z.object({
   description: z.string().trim().max(1000).optional().nullable(),
   signingOrder: z.boolean(),
   shared: z.boolean(),
+  typeId: z.string().uuid().optional().nullable(),
   roles: z.array(z.object({
     key: z.string().min(1).max(64), // existing role id, or a client-side temporary key
     name: z.string().trim().min(1).max(80),
@@ -214,8 +230,13 @@ const prefill = (f) => {
 };
 
 templatesRouter.put('/:id/setup', async (req, res) => {
-  const t = await ownTemplate(req);
+  const t = await accessTemplate(req, { level: 2, perm: 'templates.create' });
   const body = parse(setupSchema, req.body);
+  const typeId = await resolveTypeId(body.typeId);
+  // "Shared with everyone" is a sharing decision: Manage access and the share permission.
+  if (body.shared !== t.shared && (t.level < 3 || !can(req.user, 'templates.share'))) {
+    throw forbidden("You can't change who this template is shared with");
+  }
   const keys = new Set(body.roles.map((r) => r.key));
   if (keys.size !== body.roles.length) throw badRequest('Duplicate role keys');
   const names = new Set(body.roles.map((r) => r.name.toLowerCase()));
@@ -252,8 +273,9 @@ templatesRouter.put('/:id/setup', async (req, res) => {
           f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, ['NAME', 'DATE', 'TEXT'].includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)]);
     }
     await c.query(
-      'UPDATE templates SET title = $2, description = $3, signing_order = $4, shared = $5, updated_at = now() WHERE id = $1',
-      [t.id, body.title, body.description || null, body.signingOrder, body.shared]);
+      `UPDATE templates SET title = $2, description = $3, signing_order = $4, shared = $5,
+              type_id = CASE WHEN $6 THEN $7::uuid ELSE type_id END, updated_at = now() WHERE id = $1`,
+      [t.id, body.title, body.description || null, body.signingOrder, body.shared, typeId !== undefined, typeId ?? null]);
   });
   if (body.shared !== t.shared) {
     await logActivity({
@@ -261,18 +283,20 @@ templatesRouter.put('/:id/setup', async (req, res) => {
       target: { type: 'template', id: t.id, label: body.title },
     });
   }
-  res.json(await fullTemplate(await loadTemplate(t.id), req.user));
+  const updated = await loadTemplate(t.id);
+  updated.level = t.level;
+  res.json(await fullTemplate(updated, req.user));
 });
 
 /** Copy a template (yours or a shared one) into a new template that you own. */
 templatesRouter.post('/:id/duplicate', async (req, res) => {
-  const src = await usableTemplate(req);
+  const src = await accessTemplate(req, { perm: 'templates.create' });
   const rel = await saveFile('templates', 'pdf', await readFile(src.file));
   const t = await tx(async (c) => {
     const { rows } = await c.query(
-      `INSERT INTO templates (owner_id, title, description, page_count, file, file_sha256, signing_order)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [req.user.id, `Copy of ${src.title}`.slice(0, 200), src.description, src.page_count, rel, src.file_sha256, src.signing_order]);
+      `INSERT INTO templates (owner_id, title, description, page_count, file, file_sha256, signing_order, type_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [req.user.id, `Copy of ${src.title}`.slice(0, 200), src.description, src.page_count, rel, src.file_sha256, src.signing_order, src.type_id ?? null]);
     const roleMap = new Map();
     for (const r of await loadRoles(src.id, c)) {
       const n = await c.query('INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -288,12 +312,13 @@ templatesRouter.post('/:id/duplicate', async (req, res) => {
     return rows[0];
   }).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
   await logActivity({ user: req.user, action: 'Template duplicated', req, target: { type: 'template', id: t.id, label: t.title }, details: { from: src.id } });
+  t.level = 3;
   res.status(201).json(await fullTemplate(t, req.user));
 });
 
 /** Deleting a template never touches documents created from it (they have their own copy of the PDF). */
 templatesRouter.delete('/:id', async (req, res) => {
-  const t = await ownTemplate(req);
+  const t = await accessTemplate(req, { level: 3, perm: 'templates.create' });
   await query('DELETE FROM templates WHERE id = $1', [t.id]);
   await deleteFile(t.file).catch(() => {});
   await logActivity({ user: req.user, action: 'Template deleted', req, target: { type: 'template', id: t.id, label: t.title } });
@@ -331,9 +356,9 @@ function matchSigners(roles, signers, where = '') {
  */
 async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title, send, rel }) {
   const { rows } = await c.query(
-    `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256, signing_order, template_id, template_title)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-    [user.id, title, t.page_count, rel, t.file_sha256, t.signing_order, t.id, t.title]);
+    `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256, signing_order, template_id, template_title, team_id, type_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+    [user.id, title, t.page_count, rel, t.file_sha256, t.signing_order, t.id, t.title, teamFor(user, null), t.type_id ?? null]);
   const doc = rows[0];
   await logEvent({
     documentId: doc.id, actor: actor(user), action: 'Document created from template', req,
@@ -383,12 +408,13 @@ function checkSendable(roles, fields) {
 }
 
 templatesRouter.post('/:id/use', async (req, res) => {
-  const t = await usableTemplate(req);
+  const t = await accessTemplate(req, { perm: 'documents.create_from_template' });
   const body = parse(z.object({
     title: z.string().trim().max(200).optional(),
     send: z.boolean().default(true),
     signers: signersSchema,
   }), req.body);
+  if (body.send && !can(req.user, 'documents.send')) throw forbidden("Your role can't send documents. Create a draft instead.");
   const [roles, fields] = await Promise.all([loadRoles(t.id), loadTemplateFields(t.id)]);
   const pairs = matchSigners(roles, body.signers);
   if (body.send) checkSendable(roles, fields);
@@ -410,7 +436,8 @@ templatesRouter.post('/:id/use', async (req, res) => {
  * reported individually, so one bad row doesn't undo the others.
  */
 templatesRouter.post('/:id/bulk', async (req, res) => {
-  const t = await usableTemplate(req);
+  const t = await accessTemplate(req, { perm: 'documents.create_from_template' });
+  if (!can(req.user, 'documents.send')) throw forbidden("Your role can't send documents");
   const body = parse(z.object({
     rows: z.array(z.object({ title: z.string().trim().max(200).optional(), signers: signersSchema }))
       .min(1, 'Add at least one row').max(MAX_BULK, `At most ${MAX_BULK} rows at a time`),
@@ -444,4 +471,31 @@ templatesRouter.post('/:id/bulk', async (req, res) => {
     target: { type: 'template', id: t.id, label: t.title }, details: { rows: plans.length, created },
   });
   res.status(201).json({ created, failed: results.length - created, results });
+});
+
+/* ---------------------------------------------------------------- sharing */
+
+templatesRouter.get('/:id/access', async (req, res) => {
+  const t = await accessTemplate(req);
+  res.json({ ...(await accessList('template_access', 'template_id', t.id, null)), everyone: t.shared });
+});
+
+/** Replace who the template is shared with: people and teams (Use / Edit / Manage), and everyone (Use). */
+templatesRouter.put('/:id/access', async (req, res) => {
+  const t = await accessTemplate(req, { level: 3, perm: 'templates.share' });
+  const body = parse(z.object({ everyone: z.boolean(), shares: z.array(shareSchema(['use', 'edit', 'manage'])).max(200) }), req.body);
+  const shares = await validateShares(body.shares, t.owner_id, null);
+  await tx(async (c) => {
+    await c.query('UPDATE templates SET shared = $2, updated_at = now() WHERE id = $1', [t.id, body.everyone]);
+    await c.query('DELETE FROM template_access WHERE template_id = $1', [t.id]);
+    for (const sh of shares) {
+      await c.query('INSERT INTO template_access (template_id, user_id, team_id, level, granted_by) VALUES ($1,$2,$3,$4,$5)',
+        [t.id, sh.userId ?? null, sh.teamId ?? null, sh.level, req.user.id]);
+    }
+  });
+  await logActivity({
+    user: req.user, action: 'Template sharing changed', req, target: { type: 'template', id: t.id, label: t.title },
+    details: { everyone: body.everyone, shares: shares.map((sh) => `${sh.label}: ${sh.level}`) },
+  });
+  res.json({ ...(await accessList('template_access', 'template_id', t.id, null)), everyone: body.everyone });
 });

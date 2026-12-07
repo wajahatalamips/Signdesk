@@ -43,6 +43,8 @@ export const config = {
   },
   // Set to false so only admins can create accounts.
   allowSignup: process.env.ALLOW_SIGNUP !== 'false',
+  // Sign-in, sign-up and password-reset attempts per IP per 15 minutes.
+  authRateLimit: Number(process.env.AUTH_RATE_LIMIT) || 30,
   // Serve the built React app from ../client/dist when present (single-process deploy).
   serveClient: process.env.SERVE_CLIENT !== 'false',
   clientDist: path.resolve(root, '..', 'client', 'dist'),

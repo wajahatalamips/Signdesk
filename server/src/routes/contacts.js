@@ -1,13 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { query, tx } from '../db.js';
-import { requireAuth } from '../auth.js';
+import { requireAuth, requirePermission } from '../auth.js';
 import { parse, badRequest, notFound, conflict } from '../http.js';
 import { clearSavedValues, deleteFiles } from '../services/savedValues.js';
 
 // The signed-in user's private contact book.
 export const contactsRouter = Router();
-contactsRouter.use(requireAuth);
+contactsRouter.use(requireAuth, requirePermission('contacts.manage'));
 
 const opt = (max) => z.string().trim().max(max).optional().nullable().transform((v) => v || null);
 const contactSchema = z.object({

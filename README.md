@@ -99,29 +99,56 @@ Each user has a private contact book (**Contacts** in the menu): name, email, ph
 
 **Sign yourself** on the Documents page: upload a PDF, place your own fields (you're added as the signer automatically), then **Sign now**. You get the same sealed PDF and audit trail as any other document.
 
-## Templates
+## Documents (reusable templates) and signing requests
 
-A template is a PDF plus fields assigned to **roles** (e.g. "Tenant", "Landlord") rather than named people. Open **Templates** in the menu.
+In the menu, **Documents** are reusable templates and **Signing requests** are the individual copies sent out to be signed. The code and API still call them templates (`/api/templates`) and documents (`/api/documents`).
 
-- **Create**: upload a PDF with **New template**, or open any document and choose **Save as template** (its signers become roles named "Signer 1", "Signer 2"… which you can rename).
+A document is a PDF plus fields assigned to **roles** (e.g. "Tenant", "Landlord") rather than named people.
+
+- **Create**: upload a PDF with **New document**, or open any signing request and choose **Save to Documents** (its signers become roles named "Signer 1", "Signer 2"… which you can rename).
 - **Use**: pick the person for each role (search your contacts or type a name and email), then **Create signing links**, or create a draft to adjust fields first.
-- **Using a template never changes it.** Each use copies the PDF and fields into a new, independent document. Editing or deleting the template later doesn't affect documents already created from it. The document's audit trail records which template it came from.
-- **Bulk send**: one row = one separate document with its own signing links (up to 200 rows at a time). Type rows or import a CSV with columns like `Tenant name`, `Tenant email`, `Tenant access code` (download **Sample CSV** for the exact headings). Tick "same person on every row" for a role like the landlord who signs every copy. Afterwards, download all links as CSV.
-- **Share with all users**: others can use and duplicate it, but only you can edit or delete it. **Duplicate** makes your own editable copy.
+- **Using a document never changes it.** Each use copies the PDF and fields into a new, independent signing request. Editing or deleting the document later doesn't affect signing requests already created from it. The audit trail records which document it came from.
+- **Bulk send**: one row = one separate signing request with its own links (up to 200 rows at a time). Type rows or import a CSV with columns like `Tenant name`, `Tenant email`, `Tenant access code` (download **Sample CSV** for the exact headings). Tick "same person on every row" for a role like the landlord who signs every copy. Afterwards, download all links as CSV.
+- **Share** with people, teams or everyone. **Duplicate** makes your own editable copy.
+
+### Document types
+
+Documents and signing requests can have a **type**: Employee Agreement, Offer Letter, Non-Disclosure Agreement, Contract, Policy Acknowledgement, Consent Form and Invoice come built in. Both lists can be filtered by type.
+
+- Pick the type in the editor. If it isn't in the list, choose **+ Add a new type…** and type its name (anyone who can create documents can add types).
+- A signing request created from a document gets the document's type. Agreements uploaded from the **Employees** page are typed **Employee Agreement** automatically.
+- The type of a signing request can be changed at any time on its **Info** tab (it's only a label; the change is recorded in the audit trail).
+- Admins rename and delete types under **Admin → Document types** (permission `document_types.manage`). Deleting a type leaves its documents and signing requests without one.
 
 ## Users and roles
 
-| Role | Can do |
-|---|---|
-| **User** | Own documents, saved signatures, change own password |
-| **Admin** | Everything a User can, plus the **Admin** page: see all users and documents (titles and status only), create regular users, disable/enable them, reset their passwords |
-| **Super admin** | Everything an Admin can, plus manage admins, change roles, and delete accounts (with all their documents) |
+A person's **role** is a set of permissions: the most they can ever do. **Access** decides which documents and templates they can do it on: they own it, it was shared with them or one of their teams, it belongs to their team, or their role covers every document. An action needs both. For example, a Viewer given "Can manage" on a document can still only view it.
 
+| Built-in role | Can do |
+|---|---|
+| **Super admin** | Everything, including managing admins and deleting accounts. Can open and manage any document. |
+| **Admin** | Everything a Sender can. Manages users, teams, roles and employees. Opens any document (read-only unless it's theirs or shared with them). Manages documents of teams they are in. |
+| **Auditor** | Read-only: every document, audit trail, the activity log and the employee list |
+| **Manager** | A Sender who also views and manages their teams' documents, and manages employees and their agreements |
+| **Sender** (default for new accounts) | Uploads PDFs, prepares, sends, voids and deletes their own documents. Creates and shares templates. Keeps a contact book. |
+| **Template sender** | Sends documents from templates shared with them. Can't upload PDFs or change fields. |
+| **Viewer** | Sees documents shared with them or their teams and downloads signed PDFs. Can't change anything. |
+
+- **Custom roles:** go to **Admin → Roles & permissions**. Pick any combination of permissions, or duplicate a built-in role and adjust it. Built-in roles can't be edited. Deleting a custom role moves its users to another role.
+- **No escalation:** nobody can give a role, or edit a role or user, with permissions they don't have themselves. Nobody can change their own role, disable themselves or delete themselves.
+- **Sharing:** owners (and anyone with "Can manage") share a document with people or teams as *Can view*, *Can edit* or *Can manage*. Templates are shared as *Can use*, *Can edit* or *Can manage*, or with everyone.
+- **Teams:** created under **Admin → Teams**. A new document belongs to its creator's team if they are in exactly one; otherwise pick the team under **Share…**. Team members whose role covers team documents see it automatically.
+- **Leaving staff:** **Transfer** moves someone's documents, templates and contacts to another person. Deleting an account can transfer them too; otherwise they are deleted.
+- Opening or downloading someone else's document through organisation-wide access is recorded in the activity log.
 - The Super admin in `SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD` (`server/.env`) is created on startup if it doesn't exist. The password is only used at creation, so change it afterwards under **My account**.
-- Nobody can disable, demote or delete their own account, so there is always at least one Super admin.
 - Disabling a user, resetting their password, or a user changing their own password signs that user out on all devices.
 - Set `ALLOW_SIGNUP=false` to close public sign-up. Admins can still create accounts.
-- Admins see document titles and status, not document contents.
+
+## Employees
+
+The **Employees** page (permissions `employees.view` and `employees.manage`) lists each employee's ID, employee code, full name, father name, CNIC number (stored as `12345-1234567-1`), optional email (used as the signer's email on their agreements) and their **signed documents**. Agreements not signed yet sit under "not signed yet".
+
+**Upload agreement** (needs `employees.manage` and `documents.create`) uploads a PDF as a new document linked to that employee, with the employee already added as the signer. Place the signature fields, create the signing link and send it. Once it is signed, the agreement appears in the employee's signed documents. Employee codes, CNICs and emails are unique (emails ignoring case). Deleting an employee keeps their documents.
 
 ## Production
 
