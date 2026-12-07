@@ -5,6 +5,7 @@ import { useAuth } from '../auth.jsx';
 import { StatusBadge } from '../components/Layout.jsx';
 import { STATUS_LABEL } from '../fields.js';
 import { TypeFilter, TypeBadge, matchesType } from '../components/DocumentTypes.jsx';
+import NewDocumentDialog from '../components/NewDocumentDialog.jsx';
 
 const FILTERS = [
   ['ALL', 'All'],
@@ -32,7 +33,7 @@ export default function Dashboard() {
   const [typeFilter, setTypeFilter] = useState('');
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const inputRef = useRef(null);
+  const [newDoc, setNewDoc] = useState(null);       // the "Request signatures" dialog: { file } (a dropped file, or null)
   const selfRef = useRef(null);
   const nav = useNavigate();
 
@@ -57,6 +58,16 @@ export default function Dashboard() {
       setError(e.message);
       setUploading(false);
     }
+  };
+
+  // Request signatures: the PDF is filed under an agreement type chosen in the dialog (errors show there).
+  const uploadTyped = async ({ file, typeId, title }) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('typeId', typeId);
+    fd.append('title', title);
+    const d = await api('/documents', { method: 'POST', body: fd });
+    nav(`/documents/${d.document.id}/edit`);
   };
 
   const scoped = (docs || []).filter(SCOPES.find(([k]) => k === scope)[2]);
@@ -92,14 +103,13 @@ export default function Dashboard() {
           {canCreate && (
             <>
               <button type="button" className="btn" onClick={() => selfRef.current?.click()} disabled={uploading} title="Upload a PDF and sign it yourself">✍ Sign yourself</button>
-              <button type="button" className="btn primary" onClick={() => inputRef.current?.click()} disabled={uploading}>
-                {uploading ? 'Uploading…' : '+ Request signatures'}
-              </button>
+              <button type="button" className="btn primary" onClick={() => setNewDoc({ file: null })} disabled={uploading}>+ Request signatures</button>
             </>
           )}
         </div>
         <input ref={selfRef} type="file" accept="application/pdf" hidden onChange={(e) => upload(e.target.files?.[0], { self: true })} />
-        <input ref={inputRef} type="file" accept="application/pdf" hidden onChange={(e) => upload(e.target.files?.[0])} />
+        {newDoc && <NewDocumentDialog heading="Request signatures" action="Upload and continue" initialFile={newDoc.file}
+          onUpload={uploadTyped} onClose={() => setNewDoc(null)} />}
       </div>
 
       <div className="stats">
@@ -120,8 +130,9 @@ export default function Dashboard() {
         className={`dropzone ${dragging ? 'over' : ''}`}
         onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
         onDragLeave={() => setDragging(false)}
-        onDrop={(e) => { e.preventDefault(); setDragging(false); upload(e.dataTransfer.files?.[0]); }}
-        onClick={() => inputRef.current?.click()}
+        onDrop={(e) => { e.preventDefault(); setDragging(false); if (e.dataTransfer.files?.[0]) setNewDoc({ file: e.dataTransfer.files[0] }); }}
+        onClick={() => setNewDoc({ file: null })}
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setNewDoc({ file: null }); } }}
         role="button"
         tabIndex={0}
       >

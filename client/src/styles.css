@@ -319,6 +319,8 @@ textarea.input { resize: vertical; }
 .combo-list { position: absolute; left: 0; right: 0; top: calc(100% + 2px); z-index: 30; list-style: none; margin: 0; padding: 4px; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); max-height: 260px; overflow: auto; }
 .combo-list button { width: 100%; text-align: left; border: 0; background: transparent; padding: .45rem .5rem; border-radius: 6px; font: inherit; cursor: pointer; display: flex; flex-direction: column; gap: 1px; }
 .combo-list button.hi, .combo-list button:hover { background: #eef2ff; }
+.combo-note { padding: .45rem .5rem; color: var(--muted); font-size: .85rem; line-height: 1.4; }
+.combo-note + li, li + .combo-note { border-top: 1px solid var(--line); }
 .contact-tag { font-size: .75rem; opacity: .7; }
 .employee-signer { margin: .1rem 0 .4rem; line-height: 1.45; }
 
@@ -616,3 +618,12 @@ button.sa-doc:disabled { opacity: .7; cursor: default; }
 .code-input { font-family: ui-monospace, Consolas, monospace; letter-spacing: .08em; }
 .field-hint { font-weight: 400; }
 .tool-group { margin: .7rem 0 .35rem; font-size: .72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted, #64748b); }
+
+/* Bulk send: employees as rows */
+.bulk-employee { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .35rem .5rem; background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; }
+.employee-pick { border: 1px solid var(--line); border-radius: 8px; margin-top: .6rem; }
+.employee-pick-all { margin: 0; padding: .5rem .75rem; border-bottom: 1px solid var(--line); background: #f8fafc; font-weight: 500; }
+.employee-pick ul { list-style: none; margin: 0; padding: 0 .75rem; max-height: 46vh; overflow-y: auto; }
+.employee-pick li .check { margin: .4rem 0; }
+.modal-foot { align-items: center; }
+.dropzone.compact { padding: 1rem; margin: 0; font-weight: 400; }
