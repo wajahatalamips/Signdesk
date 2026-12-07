@@ -17,7 +17,7 @@ employeeLookupRouter.get('/', async (req, res) => {
   if (!q) return res.json({ employees: [] });
   // A CNIC search is digits and dashes only (so digits inside an employee code don't match CNICs).
   const digits = /^[\d\s-]+$/.test(q) ? q.replace(/\D/g, '') : '';
-  const like = `%${q.replace(/[\%_]/g, (m) => `\${m}`)}%`;
+  const like = `%${q.replace(/[\%_]/g, (m) => `\\${m}`)}%`;
   const { rows } = await query(
     `SELECT id, full_name, employee_code, cnic FROM employees
       WHERE status <> 'inactive'
