@@ -4,6 +4,8 @@ import { useAuth } from '../auth.jsx';
 import { api, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
+import ShareModal from '../components/ShareModal.jsx';
+import { TypeSelect } from '../components/DocumentTypes.jsx';
 import { FIELD_TYPES, RECIPIENT_COLORS, hexToRgba, isTextField, canPrefill, autoFontSize, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../fields.js';
 
 const FIELD_DRAG_TYPE = 'application/x-signdesk-field';
@@ -27,6 +29,7 @@ export default function DocumentEditor({ mode = 'document' }) {
   const [doc, setDoc] = useState(null);
   const [title, setTitle] = useState('');
   const [signingOrder, setSigningOrder] = useState(false);
+  const [typeId, setTypeId] = useState(null);
   const [recipients, setRecipients] = useState([]);
   const [fields, setFields] = useState([]);
   const [activeRecipient, setActiveRecipient] = useState(null);
@@ -39,14 +42,20 @@ export default function DocumentEditor({ mode = 'document' }) {
   const [pageInfos, setPageInfos] = useState([]);
   const [description, setDescription] = useState('');
   const [shared, setShared] = useState(false);
+  const [access, setAccess] = useState(null);   // what this user may do here (from the server)
+  const [owner, setOwner] = useState(null);
+  const [employee, setEmployee] = useState(null);
+  const [sharing, setSharing] = useState(false);
 
   const applyServer = useCallback((d) => {
     if (d.template) {
       setDoc(d.template);
       setTitle(d.template.title);
       setSigningOrder(d.template.signingOrder);
+      setTypeId(d.template.typeId);
       setDescription(d.template.description || '');
       setShared(d.template.shared);
+      setAccess(d.template.access);
       setRecipients(d.roles.map((r) => ({ key: r.id, name: r.name, email: '', color: r.color })));
       setFields(d.fields.map((f) => ({ ...f, key: f.id, recipientKey: f.roleId })));
       setActiveRecipient((cur) => cur && d.roles.some((r) => r.id === cur) ? cur : d.roles[0]?.id ?? null);
@@ -54,8 +63,12 @@ export default function DocumentEditor({ mode = 'document' }) {
       return;
     }
     setDoc(d.document);
+    setAccess(d.access);
+    setOwner(d.owner);
+    setEmployee(d.employee);
     setTitle(d.document.title);
     setSigningOrder(d.document.signingOrder);
+    setTypeId(d.document.typeId);
     setRecipients(d.recipients.map((r) => ({ key: r.id, name: r.name, email: r.email || '', color: r.color, hasAccessCode: r.hasAccessCode, contactId: r.contactId })));
     setFields(d.fields.map((f) => ({ ...f, key: f.id, recipientKey: f.recipientId })));
     setActiveRecipient((cur) => cur && d.recipients.some((r) => r.id === cur) ? cur : d.recipients[0]?.id ?? null);
@@ -65,9 +78,9 @@ export default function DocumentEditor({ mode = 'document' }) {
   useEffect(() => {
     api(`${base}/${id}`).then((d) => {
       if (isTpl) {
-        if (!d.template.isOwner) nav(`/templates/${id}/use`, { replace: true });
+        if (!d.template.access.can.edit) nav(`/templates/${id}/use`, { replace: true });
         else applyServer(d);
-      } else if (d.document.status !== 'DRAFT') nav(`/documents/${id}`, { replace: true });
+      } else if (d.document.status !== 'DRAFT' || !d.access.can.edit) nav(`/documents/${id}`, { replace: true });
       else {
         applyServer(d);
         if (selfSign && !d.recipients.length && user) {
@@ -228,6 +241,7 @@ export default function DocumentEditor({ mode = 'document' }) {
           description: description.trim() || null,
           signingOrder,
           shared,
+          typeId,
           roles: recipients.map((r) => ({ key: r.key, name: r.name.trim(), color: r.color })),
           fields: fields.map((f) => ({
             roleKey: f.recipientKey, type: f.type, page: f.page,
@@ -244,6 +258,7 @@ export default function DocumentEditor({ mode = 'document' }) {
       const body = {
         title: title.trim() || 'Untitled',
         signingOrder,
+        typeId,
         recipients: recipients.map((r) => ({
           key: r.key, name: r.name.trim(), email: r.email.trim() || null, color: r.color,
           contactId: r.contactId || null, saveToContacts: !!r.saveToContacts,
@@ -334,26 +349,34 @@ export default function DocumentEditor({ mode = 'document' }) {
   return (
     <div className="editor">
       <aside className="editor-side">
-        {isTpl ? <Link to="/templates" className="small">← Templates</Link> : <Link to="/" className="small">← Documents</Link>}
-        <label className="field-label">{isTpl ? 'Template name' : 'Document title'}
+        {isTpl ? <Link to="/templates" className="small">← Documents</Link> : <Link to={employee ? '/employees' : '/'} className="small">← {employee ? 'Employees' : 'Signing requests'}</Link>}
+        {employee && <div className="alert info small">Agreement for <b>{employee.fullName}</b> ({employee.employeeCode}). They're already added as the signer: place their signature fields, then create the signing link.</div>}
+        <label className="field-label">{isTpl ? 'Document name' : 'Document title'}
           <input className="input" value={title} maxLength={200} onChange={(e) => change(() => setTitle(e.target.value))} />
         </label>
+        <div className="field-label">Type
+          <TypeSelect value={typeId} onChange={(v) => change(() => setTypeId(v))} />
+        </div>
         {isTpl && (
           <>
             <label className="field-label">Description (optional)
               <textarea className="input" rows={2} value={description} maxLength={1000} onChange={(e) => change(() => setDescription(e.target.value))} />
             </label>
-            <label className="check">
-              <input type="checkbox" checked={shared} onChange={(e) => change(() => setShared(e.target.checked))} />
-              Share with all users
-            </label>
-            <p className="muted small tight">Everyone can use and copy a shared template. Only you can edit it.</p>
+            {access?.can.share && (
+              <>
+                <label className="check">
+                  <input type="checkbox" checked={shared} onChange={(e) => change(() => setShared(e.target.checked))} />
+                  Everyone can use this document
+                </label>
+                <p className="muted small tight">To share with specific people or teams, or let others edit it, use Share on the Documents page.</p>
+              </>
+            )}
           </>
         )}
 
         <section>
           <h4>{isTpl ? 'Roles' : 'Signers'}</h4>
-          {isTpl && <p className="muted small">Roles stand for the people who will sign, e.g. "Tenant" and "Landlord". You pick the actual people each time you use the template.</p>}
+          {isTpl && <p className="muted small">Roles stand for the people who will sign, e.g. "Tenant" and "Landlord". You pick the actual people each time you use this document.</p>}
           <div className="recipient-list">
             {recipients.map((r, i) => (
               <RecipientRow
@@ -439,11 +462,13 @@ export default function DocumentEditor({ mode = 'document' }) {
 
         <div className="side-actions">
           {error && <div className="alert error">{error}</div>}
-          <button type="button" className="btn block" onClick={() => save().catch(() => {})} disabled={busy || !dirty}>{dirty ? (isTpl ? 'Save template' : 'Save draft') : 'Saved'}</button>
+          <button type="button" className="btn block" onClick={() => save().catch(() => {})} disabled={busy || !dirty}>{dirty ? (isTpl ? 'Save document' : 'Save draft') : 'Saved'}</button>
           {isTpl ? (
             <button type="button" className="btn primary block" onClick={useTemplate} disabled={busy || problems.length > 0}>
-              Use this template →
+              Use this document →
             </button>
+          ) : !access?.can.send ? (
+            <p className="muted small">Your role can prepare this draft but not send it. Someone who can send will create the signing links.</p>
           ) : onlyMe ? (
             <button type="button" className="btn primary block" onClick={signNow} disabled={busy || problems.length > 0}>
               {busy ? 'Preparing…' : 'Sign now →'}
@@ -454,9 +479,12 @@ export default function DocumentEditor({ mode = 'document' }) {
             </button>
           )}
           {problems.length > 0 && <ul className="problems small">{[...new Set(problems)].map((p) => <li key={p}>{p}</li>)}</ul>}
-          {!isTpl && (
+          {!isTpl && access?.can.share && (
+            <button type="button" className="btn small ghost block" onClick={() => setSharing(true)}>Share…</button>
+          )}
+          {!isTpl && access?.can.saveAsTemplate && (
             <button type="button" className="btn small ghost block" onClick={saveAsTemplate} disabled={busy} title="Reuse this PDF and field layout for other people">
-              Save as template
+              Save to Documents
             </button>
           )}
         </div>
@@ -484,6 +512,7 @@ export default function DocumentEditor({ mode = 'document' }) {
         />
       </section>
 
+      {sharing && <ShareModal kind="document" id={id} title={title} owner={owner} onClose={() => setSharing(false)} />}
       {confirmSend && (
         <Modal
           title="Create signing links?"

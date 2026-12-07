@@ -14,6 +14,7 @@ import Contacts from './pages/Contacts.jsx';
 import Templates from './pages/Templates.jsx';
 import TemplateUse from './pages/TemplateUse.jsx';
 import TemplateBulk from './pages/TemplateBulk.jsx';
+import Employees from './pages/Employees.jsx';
 import './styles.css';
 
 createRoot(document.getElementById('root')).render(
@@ -35,6 +36,7 @@ createRoot(document.getElementById('root')).render(
             <Route path="/templates/:id/edit" element={<DocumentEditor mode="template" key="template" />} />
             <Route path="/templates/:id/use" element={<TemplateUse />} />
             <Route path="/templates/:id/bulk" element={<TemplateBulk />} />
+            <Route path="/employees" element={<Employees />} />
             <Route path="/account" element={<MySignature />} />
             <Route path="/my-signature" element={<Navigate to="/account" replace />} />
             <Route path="/admin" element={<RequireAdmin><AdminPage /></RequireAdmin>} />

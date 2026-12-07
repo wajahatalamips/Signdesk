@@ -4,9 +4,11 @@ import { api, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import SignerInput, { emptySigner, signerPayload } from '../components/SignerInput.jsx';
 import { FIELD_TYPES, hexToRgba } from '../fields.js';
+import { useAuth } from '../auth.jsx';
 
 /** Fill in the people for each role; creates a new, independent document from the template. */
 export default function TemplateUse() {
+  const { can } = useAuth();
   const { id } = useParams();
   const nav = useNavigate();
   const [tpl, setTpl] = useState(null);
@@ -50,10 +52,10 @@ export default function TemplateUse() {
   return (
     <div className="editor wide-side">
       <aside className="editor-side">
-        <Link to="/templates" className="small">← Templates</Link>
+        <Link to="/templates" className="small">← Documents</Link>
         <h2 className="detail-title">Use “{tpl.template.title}”</h2>
         <p className="muted small">
-          This creates a new document with its own copy of the PDF and fields. The template is not changed.
+          This creates a new signing request with its own copy of the PDF and fields. The document itself is not changed.
           {!tpl.template.isOwner && tpl.template.ownerName && <> Shared by {tpl.template.ownerName}.</>}
         </p>
         {tpl.template.description && <p className="small">{tpl.template.description}</p>}
@@ -74,15 +76,17 @@ export default function TemplateUse() {
         <div className="side-actions">
           {error && <div className="alert error">{error}</div>}
           {emptyRoles.length > 0 && (
-            <div className="alert">{emptyRoles.map((r) => r.name).join(', ')} has no fields in this template, so links can't be created yet.
-              {tpl.template.isOwner ? <> <Link to={`/templates/${id}/edit`}>Edit the template</Link>.</> : ' Ask the owner to fix it.'}
+            <div className="alert">{emptyRoles.map((r) => r.name).join(', ')} has no fields in this document, so links can't be created yet.
+              {tpl.template.access.can.edit ? <> <Link to={`/templates/${id}/edit`}>Edit the template</Link>.</> : ' Ask the owner to fix it.'}
             </div>
           )}
-          <button type="button" className="btn primary block" onClick={() => create(true)} disabled={busy || missing.length > 0 || emptyRoles.length > 0}>
-            {busy ? 'Creating…' : 'Create signing links →'}
-          </button>
+          {can('documents.send') && (
+            <button type="button" className="btn primary block" onClick={() => create(true)} disabled={busy || missing.length > 0 || emptyRoles.length > 0}>
+              {busy ? 'Creating…' : 'Create signing links →'}
+            </button>
+          )}
           <button type="button" className="btn block" onClick={() => create(false)} disabled={busy || missing.length > 0}>
-            Create as draft (adjust fields first)
+            {can('documents.edit') ? 'Create as draft (adjust fields first)' : 'Create as draft'}
           </button>
           {missing.length > 0 && <ul className="problems small"><li>Enter a name for {missing.map((r) => r.name).join(', ')}.</li></ul>}
         </div>

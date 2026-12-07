@@ -1,15 +1,18 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api.js';
+import { useAuth } from '../auth.jsx';
 
 /**
  * Name + email for one signer, with search in the user's contacts.
  * value: { name, email, contactId, saveToContacts, accessCode }
  */
 export default function SignerInput({ value, onChange, showAccessCode = true }) {
+  const { can } = useAuth();
+  const contacts = can('contacts.manage');
   const [matches, setMatches] = useState([]);
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(0);
-  const term = value.contactId ? '' : (value.name || value.email || '').trim();
+  const term = value.contactId || !contacts ? '' : (value.name || value.email || '').trim();
 
   useEffect(() => {
     if (!term) { setMatches([]); return; }
@@ -36,7 +39,7 @@ export default function SignerInput({ value, onChange, showAccessCode = true }) 
   return (
     <div className="signer-input" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}>
       <div className="combo">
-        <input className="input" placeholder="Name, or search contacts" value={value.name} maxLength={120}
+        <input className="input" placeholder={contacts ? 'Name, or search contacts' : 'Name'} value={value.name} maxLength={120}
           onChange={(e) => { edit({ name: e.target.value }); setOpen(true); }} onFocus={() => setOpen(true)} onKeyDown={onKey} />
         {open && matches.length > 0 && (
           <ul className="combo-list" role="listbox">
@@ -57,7 +60,7 @@ export default function SignerInput({ value, onChange, showAccessCode = true }) 
           onChange={(e) => onChange({ ...value, accessCode: e.target.value })} />
       )}
       <div className="row gap small">
-        {value.contactId ? <span className="muted">👤 From your contacts</span> : value.email.trim() && (
+        {value.contactId ? <span className="muted">👤 From your contacts</span> : contacts && value.email.trim() && (
           <label className="check"><input type="checkbox" checked={value.saveToContacts !== false}
             onChange={(e) => onChange({ ...value, saveToContacts: e.target.checked })} /> Save to my contacts</label>
         )}

@@ -6,13 +6,13 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { query } from '../db.js';
 import { parse, badRequest, conflict, unauthorized, forbidden } from '../http.js';
-import { issueSession, clearSession, requireAuth, publicUser, COOKIE } from '../auth.js';
+import { issueSession, clearSession, requireAuth, publicUser, loadUser, defaultRoleId, COOKIE } from '../auth.js';
 import { sendMail } from '../services/mailer.js';
 import { logActivity } from '../services/activity.js';
 
 export const authRouter = Router();
 
-const limiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false });
+const limiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: config.authRateLimit, standardHeaders: true, legacyHeaders: false });
 
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 12);
 
@@ -25,12 +25,13 @@ authRouter.post('/register', limiter, async (req, res) => {
   const hash = await bcrypt.hash(body.password, 12);
   try {
     const { rows } = await query(
-      'INSERT INTO users (email, name, password_hash) VALUES ($1,$2,$3) RETURNING *',
-      [body.email, body.name, hash],
+      'INSERT INTO users (email, name, password_hash, role_id) VALUES ($1,$2,$3,$4) RETURNING id',
+      [body.email, body.name, hash, await defaultRoleId()],
     );
-    issueSession(res, rows[0]);
-    await logActivity({ user: rows[0], action: 'Account created (sign-up)', req, target: { type: 'user', id: rows[0].id, label: rows[0].email } });
-    res.status(201).json({ user: publicUser(rows[0]) });
+    const user = await loadUser('u.id = $1', [rows[0].id]);
+    issueSession(res, user);
+    await logActivity({ user, action: 'Account created (sign-up)', req, target: { type: 'user', id: user.id, label: user.email } });
+    res.status(201).json({ user: publicUser(user) });
   } catch (e) {
     if (e.code === '23505') throw conflict('An account with this email already exists');
     throw e;
@@ -39,8 +40,7 @@ authRouter.post('/register', limiter, async (req, res) => {
 
 authRouter.post('/login', limiter, async (req, res) => {
   const body = parse(z.object({ email, password: z.string().min(1).max(200) }), req.body);
-  const { rows } = await query('SELECT * FROM users WHERE lower(email) = $1', [body.email]);
-  const user = rows[0];
+  const user = await loadUser('lower(u.email) = $1', [body.email]);
   // Compare against a dummy hash when the user is missing to keep timing similar.
   const ok = await bcrypt.compare(body.password, user?.password_hash ?? DUMMY_HASH);
   if (!user || !ok) {
@@ -108,9 +108,10 @@ authRouter.post('/reset', limiter, async (req, res) => {
             session_version = session_version + 1 WHERE id = $2 RETURNING *`,
     [pw, rows[0].id],
   );
-  issueSession(res, updated.rows[0]);
-  await logActivity({ user: updated.rows[0], action: 'Password reset via email link', req });
-  res.json({ user: publicUser(updated.rows[0]) });
+  const user = await loadUser('u.id = $1', [updated.rows[0].id]);
+  issueSession(res, user);
+  await logActivity({ user, action: 'Password reset via email link', req });
+  res.json({ user: publicUser(user) });
 });
 
 // Signed-in user changes their own password. Signs out their other sessions.
@@ -121,7 +122,8 @@ authRouter.post('/change-password', limiter, requireAuth, async (req, res) => {
     'UPDATE users SET password_hash = $1, session_version = session_version + 1 WHERE id = $2 RETURNING *',
     [await bcrypt.hash(body.newPassword, 12), req.user.id],
   );
-  issueSession(res, rows[0]);
-  await logActivity({ user: rows[0], action: 'Changed own password', req });
-  res.json({ user: publicUser(rows[0]) });
+  const user = await loadUser('u.id = $1', [rows[0].id]);
+  issueSession(res, user);
+  await logActivity({ user, action: 'Changed own password', req });
+  res.json({ user: publicUser(user) });
 });

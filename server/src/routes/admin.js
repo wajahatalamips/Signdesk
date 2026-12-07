@@ -2,15 +2,27 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { query, tx } from '../db.js';
-import { requireAuth, requireAdmin, isSuperAdmin, publicUser, ROLES } from '../auth.js';
+import { requireAuth, requirePermission, publicUser, USER_SELECT, withAccess, loadUser } from '../auth.js';
 import { parse, badRequest, forbidden, notFound, conflict } from '../http.js';
 import { deleteFile } from '../services/storage.js';
 import { logActivity } from '../services/activity.js';
+import {
+  PERMISSIONS, ADMIN_PAGE_PERMISSIONS, withinOwn, cleanPermissions,
+} from '../services/permissions.js';
 
-// Administration. ADMIN manages regular users; SUPER_ADMIN manages everyone and assigns roles.
-// Nobody can disable, demote or delete their own account, so a Super admin always remains.
+/*
+ * Administration, by permission:
+ *   users.manage   create users, change their name/role, disable, reset passwords
+ *   users.delete   delete accounts (their documents are transferred or deleted)
+ *   teams.manage   teams and members
+ *   roles.manage   custom roles
+ *   activity.view_all, documents.view_all   activity feed, document overview
+ * Nobody can manage their own account here, manage someone whose role has permissions they
+ * don't have, or hand out permissions they don't have. So a Super admin always remains, and an
+ * admin can't make themselves more powerful through another account or a custom role.
+ */
 export const adminRouter = Router();
-adminRouter.use(requireAuth, requireAdmin);
+adminRouter.use(requireAuth, requirePermission(...ADMIN_PAGE_PERMISSIONS));
 
 const uuid = z.string().uuid();
 const password = z.string().min(8, 'Password must be at least 8 characters').max(200);
@@ -21,95 +33,143 @@ const adminUser = (u) => ({
   disabledAt: u.disabled_at,
   lastLoginAt: u.last_login_at,
   documentCount: u.document_count ?? undefined,
+  templateCount: u.template_count ?? undefined,
 });
 
 async function loadTarget(req) {
-  const id = parse(uuid, req.params.id);
-  const { rows } = await query('SELECT * FROM users WHERE id = $1', [id]);
-  if (!rows[0]) throw notFound('User not found');
+  const u = await loadUser('u.id = $1', [parse(uuid, req.params.id)]);
+  if (!u) throw notFound('User not found');
+  return u;
+}
+
+async function loadRole(id) {
+  const { rows } = await query('SELECT * FROM roles WHERE id = $1', [id]);
+  if (!rows[0]) throw badRequest('That role no longer exists');
   return rows[0];
 }
 
-/** Can the acting admin manage this account at all? */
+/** Can the acting user manage this account at all? */
 function assertCanManage(actor, target) {
   if (actor.id === target.id) throw forbidden('You cannot change your own account here. Use My account instead.');
-  if (!isSuperAdmin(actor) && target.role !== 'USER') throw forbidden('Only a Super admin can manage admin accounts');
+  if (!withinOwn(actor, [...target.permissions])) {
+    throw forbidden(`${target.name} has permissions you don't have, so only someone with more access can manage this account`);
+  }
+}
+
+/** Can the acting user give this role to someone? */
+function assertCanAssign(actor, role) {
+  if (!withinOwn(actor, cleanPermissions(role.permissions))) {
+    throw forbidden(`You can't give the ${role.name} role: it has permissions you don't have`);
+  }
 }
 
 adminRouter.get('/stats', async (req, res) => {
   const users = (await query(`SELECT count(*)::int AS total,
-      count(*) FILTER (WHERE disabled_at IS NOT NULL)::int AS disabled,
-      count(*) FILTER (WHERE role <> 'USER')::int AS admins FROM users`)).rows[0];
+      count(*) FILTER (WHERE u.disabled_at IS NOT NULL)::int AS disabled,
+      count(*) FILTER (WHERE r.key IN ('SUPER_ADMIN','ADMIN'))::int AS admins
+      FROM users u JOIN roles r ON r.id = u.role_id`)).rows[0];
   const docs = (await query('SELECT status, count(*)::int AS n FROM documents GROUP BY status')).rows;
-  res.json({ users, documents: Object.fromEntries(docs.map((d) => [d.status, d.n])) });
+  const teams = (await query('SELECT count(*)::int AS n FROM teams')).rows[0].n;
+  res.json({ users, teams, documents: Object.fromEntries(docs.map((d) => [d.status, d.n])) });
 });
 
-adminRouter.get('/users', async (req, res) => {
+/* ------------------------------------------------------------------ users */
+
+adminRouter.get('/users', requirePermission('users.manage', 'teams.manage', 'roles.manage'), async (req, res) => {
   const q = String(req.query.q || '').trim().slice(0, 100);
   const { rows } = await query(
-    `SELECT u.*, (SELECT count(*)::int FROM documents d WHERE d.owner_id = u.id) AS document_count
-       FROM users u
-      WHERE $1 = '' OR u.email ILIKE '%' || $1 || '%' OR u.name ILIKE '%' || $1 || '%'
-      ORDER BY (u.role = 'SUPER_ADMIN') DESC, (u.role = 'ADMIN') DESC, u.created_at DESC
+    `SELECT x.*,
+            (SELECT count(*)::int FROM documents d WHERE d.owner_id = x.id) AS document_count,
+            (SELECT count(*)::int FROM templates t WHERE t.owner_id = x.id) AS template_count
+       FROM (${USER_SELECT}) x
+      WHERE $1 = '' OR x.email ILIKE '%' || $1 || '%' OR x.name ILIKE '%' || $1 || '%'
+      ORDER BY (x.role_key = 'SUPER_ADMIN') DESC, (x.role_key = 'ADMIN') DESC, x.created_at DESC
       LIMIT 500`,
     [q],
   );
-  res.json({ users: rows.map(adminUser) });
+  res.json({ users: rows.map((u) => adminUser(withAccess(u))) });
 });
 
-adminRouter.post('/users', async (req, res) => {
+adminRouter.post('/users', requirePermission('users.manage'), async (req, res) => {
   const body = parse(z.object({
     name: z.string().trim().min(1).max(120),
     email: z.string().trim().toLowerCase().email().max(254),
     password,
-    role: z.enum(ROLES).default('USER'),
+    roleId: uuid,
+    teamIds: z.array(uuid).max(50).default([]),
   }), req.body);
-  if (body.role !== 'USER' && !isSuperAdmin(req.user)) throw forbidden('Only a Super admin can create admin accounts');
+  const role = await loadRole(body.roleId);
+  assertCanAssign(req.user, role);
   try {
-    const { rows } = await query(
-      'INSERT INTO users (email, name, password_hash, role) VALUES ($1,$2,$3,$4) RETURNING *',
-      [body.email, body.name, await bcrypt.hash(body.password, 12), body.role],
-    );
-    await logActivity({ user: req.user, action: `Created ${body.role === 'USER' ? 'user' : body.role === 'ADMIN' ? 'admin' : 'super admin'} account`, req, target: { type: 'user', id: rows[0].id, label: rows[0].email } });
-    res.status(201).json({ user: adminUser(rows[0]) });
+    const id = await tx(async (c) => {
+      const { rows } = await c.query(
+        'INSERT INTO users (email, name, password_hash, role_id) VALUES ($1,$2,$3,$4) RETURNING id',
+        [body.email, body.name, await bcrypt.hash(body.password, 12), role.id],
+      );
+      for (const t of body.teamIds) {
+        await c.query('INSERT INTO team_members (team_id, user_id) SELECT id, $2 FROM teams WHERE id = $1', [t, rows[0].id]);
+      }
+      return rows[0].id;
+    });
+    const user = await loadUser('u.id = $1', [id]);
+    await logActivity({ user: req.user, action: `Created account (${role.name})`, req, target: { type: 'user', id, label: user.email } });
+    res.status(201).json({ user: adminUser(user) });
   } catch (e) {
     if (e.code === '23505') throw conflict('An account with this email already exists');
     throw e;
   }
 });
 
-adminRouter.patch('/users/:id', async (req, res) => {
+adminRouter.patch('/users/:id', requirePermission('users.manage'), async (req, res) => {
   const target = await loadTarget(req);
   assertCanManage(req.user, target);
   const body = parse(z.object({
     name: z.string().trim().min(1).max(120).optional(),
-    role: z.enum(ROLES).optional(),
+    roleId: uuid.optional(),
     disabled: z.boolean().optional(),
   }), req.body);
-  if (body.role && body.role !== target.role && !isSuperAdmin(req.user)) throw forbidden('Only a Super admin can change roles');
+  let role = null;
+  if (body.roleId && body.roleId !== target.role_id) {
+    role = await loadRole(body.roleId);
+    assertCanAssign(req.user, role);
+  }
 
   const sets = [];
   const params = [target.id];
   if (body.name !== undefined) { params.push(body.name); sets.push(`name = $${params.length}`); }
-  if (body.role !== undefined) { params.push(body.role); sets.push(`role = $${params.length}`); }
+  if (role) { params.push(role.id); sets.push(`role_id = $${params.length}`); }
   if (body.disabled !== undefined) {
     sets.push(body.disabled ? 'disabled_at = COALESCE(disabled_at, now())' : 'disabled_at = NULL');
     // Disabling signs the user out immediately.
     if (body.disabled) sets.push('session_version = session_version + 1');
   }
   if (!sets.length) throw badRequest('Nothing to change');
-  const { rows } = await query(`UPDATE users SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, params);
+  await query(`UPDATE users SET ${sets.join(', ')} WHERE id = $1`, params);
   const what = [
-    body.role !== undefined && body.role !== target.role ? `role ${target.role} → ${body.role}` : null,
+    role ? `role ${target.role_name} → ${role.name}` : null,
     body.disabled === true && !target.disabled_at ? 'disabled' : null,
     body.disabled === false && target.disabled_at ? 're-enabled' : null,
     body.name !== undefined && body.name !== target.name ? 'renamed' : null,
   ].filter(Boolean);
   await logActivity({ user: req.user, action: `Updated account${what.length ? `: ${what.join(', ')}` : ''}`, req, target: { type: 'user', id: target.id, label: target.email }, details: body });
-  res.json({ user: adminUser(rows[0]) });
+  res.json({ user: adminUser(await loadUser('u.id = $1', [target.id])) });
 });
 
-adminRouter.post('/users/:id/reset-password', async (req, res) => {
+/** Set the teams a user belongs to. */
+adminRouter.put('/users/:id/teams', requirePermission('teams.manage'), async (req, res) => {
+  const target = await loadTarget(req);
+  const { teamIds } = parse(z.object({ teamIds: z.array(uuid).max(50) }), req.body);
+  await tx(async (c) => {
+    await c.query('DELETE FROM team_members WHERE user_id = $1', [target.id]);
+    for (const t of new Set(teamIds)) {
+      await c.query('INSERT INTO team_members (team_id, user_id) SELECT id, $2 FROM teams WHERE id = $1', [t, target.id]);
+    }
+  });
+  await logActivity({ user: req.user, action: 'Changed team membership', req, target: { type: 'user', id: target.id, label: target.email }, details: { teamIds } });
+  res.json({ user: adminUser(await loadUser('u.id = $1', [target.id])) });
+});
+
+adminRouter.post('/users/:id/reset-password', requirePermission('users.manage'), async (req, res) => {
   const target = await loadTarget(req);
   assertCanManage(req.user, target);
   const body = parse(z.object({ password }), req.body);
@@ -122,11 +182,49 @@ adminRouter.post('/users/:id/reset-password', async (req, res) => {
   res.json({ ok: true });
 });
 
-adminRouter.delete('/users/:id', async (req, res) => {
-  if (!isSuperAdmin(req.user)) throw forbidden('Only a Super admin can delete accounts');
+/**
+ * Move a user's documents, templates and contacts to someone else. Contacts whose email the new
+ * owner already has stay behind. Runs inside transaction `c`.
+ */
+async function transferOwnership(c, fromId, toId) {
+  const docs = await c.query('UPDATE documents SET owner_id = $2, updated_at = now() WHERE owner_id = $1', [fromId, toId]);
+  const tpls = await c.query('UPDATE templates SET owner_id = $2, updated_at = now() WHERE owner_id = $1', [fromId, toId]);
+  const contacts = await c.query(
+    `UPDATE contacts SET owner_id = $2, updated_at = now()
+      WHERE owner_id = $1 AND deleted_at IS NULL
+        AND lower(email) NOT IN (SELECT lower(email) FROM contacts WHERE owner_id = $2 AND deleted_at IS NULL)`,
+    [fromId, toId]);
+  // A share to the new owner is now pointless; the owner has full access.
+  await c.query('DELETE FROM document_access a USING documents d WHERE a.document_id = d.id AND d.owner_id = $1 AND a.user_id = $1', [toId]);
+  await c.query('DELETE FROM template_access a USING templates t WHERE a.template_id = t.id AND t.owner_id = $1 AND a.user_id = $1', [toId]);
+  return { documents: docs.rowCount, templates: tpls.rowCount, contacts: contacts.rowCount };
+}
+
+async function transferTarget(id, from) {
+  if (!id) return null;
+  if (id === from.id) throw badRequest('Choose someone else to receive the documents');
+  const to = await loadUser('u.id = $1', [id]);
+  if (!to || to.disabled_at) throw badRequest('The person receiving the documents needs an active account');
+  return to;
+}
+
+/** Give everything a user owns to another user (e.g. before disabling a leaver). */
+adminRouter.post('/users/:id/transfer', requirePermission('users.manage'), async (req, res) => {
   const target = await loadTarget(req);
   assertCanManage(req.user, target);
-  const files = await tx(async (c) => {
+  const to = await transferTarget(parse(z.object({ toUserId: uuid }), req.body).toUserId, target);
+  const moved = await tx((c) => transferOwnership(c, target.id, to.id));
+  await logActivity({ user: req.user, action: `Transferred documents and templates to ${to.email}`, req, target: { type: 'user', id: target.id, label: target.email }, details: moved });
+  res.json({ moved });
+});
+
+/** Delete an account. With ?transferTo=<user id> their documents, templates and contacts move to that user first. */
+adminRouter.delete('/users/:id', requirePermission('users.delete'), async (req, res) => {
+  const target = await loadTarget(req);
+  assertCanManage(req.user, target);
+  const to = await transferTarget(req.query.transferTo ? parse(uuid, req.query.transferTo) : null, target);
+  const { files, moved } = await tx(async (c) => {
+    const movedNow = to ? await transferOwnership(c, target.id, to.id) : null;
     const { rows } = await c.query(
       `SELECT original_file AS f FROM documents WHERE owner_id = $1
        UNION ALL SELECT final_file FROM documents WHERE owner_id = $1 AND final_file IS NOT NULL
@@ -138,43 +236,225 @@ adminRouter.delete('/users/:id', async (req, res) => {
                   WHERE ct.owner_id = $1 AND v.value_file IS NOT NULL`,
       [target.id],
     );
-    await c.query('DELETE FROM users WHERE id = $1', [target.id]); // cascades documents, fields, audit, saved signatures, templates
-    return rows.map((r) => r.f);
+    await c.query('DELETE FROM users WHERE id = $1', [target.id]); // cascades whatever wasn't transferred
+    return { files: rows.map((r) => r.f), moved: movedNow };
   });
   for (const f of files) await deleteFile(f).catch(() => {});
-  await logActivity({ user: req.user, action: 'Deleted account and its documents', req, target: { type: 'user', id: target.id, label: target.email }, details: { files: files.length } });
+  await logActivity({
+    user: req.user, action: to ? `Deleted account; documents transferred to ${to.email}` : 'Deleted account and its documents',
+    req, target: { type: 'user', id: target.id, label: target.email }, details: { files: files.length, moved },
+  });
   res.status(204).end();
 });
 
-// Overview of all documents (titles and status only; contents stay private to their owners).
-adminRouter.get('/documents', async (req, res) => {
+/* ------------------------------------------------------------------ roles */
+
+const roleSchema = z.object({
+  name: z.string().trim().min(1).max(60),
+  description: z.string().trim().max(300).optional().nullable(),
+  permissions: z.array(z.string()).max(100),
+});
+
+const publicRole = (r) => ({
+  id: r.id,
+  key: r.key,
+  name: r.name,
+  description: r.description,
+  permissions: cleanPermissions(r.permissions),
+  system: r.is_system,
+  userCount: r.user_count ?? undefined,
+});
+
+adminRouter.get('/roles', requirePermission('users.manage', 'roles.manage'), async (req, res) => {
+  const { rows } = await query(
+    `SELECT r.*, (SELECT count(*)::int FROM users u WHERE u.role_id = r.id) AS user_count
+       FROM roles r
+      ORDER BY r.is_system DESC,
+               array_position(ARRAY['SUPER_ADMIN','ADMIN','AUDITOR','MANAGER','SENDER','TEMPLATE_SENDER','VIEWER'], r.key),
+               lower(r.name)`);
+  res.json({
+    permissions: PERMISSIONS,
+    roles: rows.map((r) => ({ ...publicRole(r), assignable: withinOwn(req.user, cleanPermissions(r.permissions)) })),
+  });
+});
+
+function checkRoleBody(req, body) {
+  const unknown = body.permissions.filter((p) => !PERMISSIONS.some((x) => x.key === p));
+  if (unknown.length) throw badRequest(`Unknown permission: ${unknown[0]}`);
+  const perms = cleanPermissions(body.permissions);
+  if (!withinOwn(req.user, perms)) throw forbidden("A role can't have permissions you don't have yourself");
+  return perms;
+}
+
+adminRouter.post('/roles', requirePermission('roles.manage'), async (req, res) => {
+  const body = parse(roleSchema, req.body);
+  const perms = checkRoleBody(req, body);
+  try {
+    const { rows } = await query(
+      'INSERT INTO roles (name, description, permissions, created_by) VALUES ($1,$2,$3,$4) RETURNING *',
+      [body.name, body.description || null, perms, req.user.id]);
+    await logActivity({ user: req.user, action: 'Role created', req, target: { type: 'role', id: rows[0].id, label: body.name }, details: { permissions: perms } });
+    res.status(201).json({ role: publicRole({ ...rows[0], user_count: 0 }) });
+  } catch (e) {
+    if (e.code === '23505') throw conflict('There is already a role with this name');
+    throw e;
+  }
+});
+
+async function editableRole(req) {
+  const { rows } = await query('SELECT * FROM roles WHERE id = $1', [parse(uuid, req.params.id)]);
+  if (!rows[0]) throw notFound('Role not found');
+  if (rows[0].is_system) throw forbidden('Built-in roles can’t be changed. Duplicate it to make your own version.');
+  // Editing a role changes the access of everyone who has it: same limit as assigning it.
+  if (!withinOwn(req.user, cleanPermissions(rows[0].permissions))) throw forbidden("This role has permissions you don't have");
+  return rows[0];
+}
+
+adminRouter.patch('/roles/:id', requirePermission('roles.manage'), async (req, res) => {
+  const role = await editableRole(req);
+  const body = parse(roleSchema, req.body);
+  const perms = checkRoleBody(req, body);
+  try {
+    const { rows } = await query(
+      'UPDATE roles SET name = $2, description = $3, permissions = $4, updated_at = now() WHERE id = $1 RETURNING *',
+      [role.id, body.name, body.description || null, perms]);
+    const added = perms.filter((p) => !role.permissions.includes(p));
+    const removed = role.permissions.filter((p) => !perms.includes(p));
+    await logActivity({ user: req.user, action: 'Role changed', req, target: { type: 'role', id: role.id, label: body.name }, details: { added, removed } });
+    const count = (await query('SELECT count(*)::int AS n FROM users WHERE role_id = $1', [role.id])).rows[0].n;
+    res.json({ role: publicRole({ ...rows[0], user_count: count }) });
+  } catch (e) {
+    if (e.code === '23505') throw conflict('There is already a role with this name');
+    throw e;
+  }
+});
+
+/** Delete a custom role. Its users move to `moveTo` (required when anyone has it). */
+adminRouter.delete('/roles/:id', requirePermission('roles.manage'), async (req, res) => {
+  const role = await editableRole(req);
+  const count = (await query('SELECT count(*)::int AS n FROM users WHERE role_id = $1', [role.id])).rows[0].n;
+  let moveTo = null;
+  if (count) {
+    if (!req.query.moveTo) throw conflict(`${count} user${count === 1 ? ' has' : 's have'} this role. Choose a role to move them to.`);
+    moveTo = await loadRole(parse(uuid, req.query.moveTo));
+    if (moveTo.id === role.id) throw badRequest('Choose a different role');
+    assertCanAssign(req.user, moveTo);
+  }
+  await tx(async (c) => {
+    if (moveTo) await c.query('UPDATE users SET role_id = $2 WHERE role_id = $1', [role.id, moveTo.id]);
+    await c.query('DELETE FROM roles WHERE id = $1', [role.id]);
+  });
+  await logActivity({ user: req.user, action: 'Role deleted', req, target: { type: 'role', id: role.id, label: role.name }, details: { users: count, movedTo: moveTo?.name ?? null } });
+  res.status(204).end();
+});
+
+/* ------------------------------------------------------------------ teams */
+
+const teamSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(300).optional().nullable(),
+});
+
+async function teamWithMembers(id) {
+  const { rows } = await query('SELECT * FROM teams WHERE id = $1', [id]);
+  if (!rows[0]) throw notFound('Team not found');
+  const members = (await query(
+    `SELECT u.id, u.name, u.email, r.name AS role_name, u.disabled_at
+       FROM team_members m JOIN users u ON u.id = m.user_id JOIN roles r ON r.id = u.role_id
+      WHERE m.team_id = $1 ORDER BY lower(u.name)`, [id])).rows;
+  return {
+    id: rows[0].id, name: rows[0].name, description: rows[0].description, createdAt: rows[0].created_at,
+    members: members.map((m) => ({ id: m.id, name: m.name, email: m.email, roleName: m.role_name, disabled: !!m.disabled_at })),
+  };
+}
+
+adminRouter.get('/teams', requirePermission('teams.manage', 'users.manage'), async (req, res) => {
+  const { rows } = await query(
+    `SELECT t.*, (SELECT count(*)::int FROM team_members m WHERE m.team_id = t.id) AS member_count,
+            (SELECT count(*)::int FROM documents d WHERE d.team_id = t.id) AS document_count
+       FROM teams t ORDER BY lower(t.name)`);
+  res.json({ teams: rows.map((t) => ({ id: t.id, name: t.name, description: t.description, memberCount: t.member_count, documentCount: t.document_count })) });
+});
+
+adminRouter.get('/teams/:id', requirePermission('teams.manage', 'users.manage'), async (req, res) => {
+  res.json({ team: await teamWithMembers(parse(uuid, req.params.id)) });
+});
+
+adminRouter.post('/teams', requirePermission('teams.manage'), async (req, res) => {
+  const body = parse(teamSchema, req.body);
+  try {
+    const { rows } = await query('INSERT INTO teams (name, description) VALUES ($1,$2) RETURNING id', [body.name, body.description || null]);
+    await logActivity({ user: req.user, action: 'Team created', req, target: { type: 'team', id: rows[0].id, label: body.name } });
+    res.status(201).json({ team: await teamWithMembers(rows[0].id) });
+  } catch (e) {
+    if (e.code === '23505') throw conflict('There is already a team with this name');
+    throw e;
+  }
+});
+
+adminRouter.patch('/teams/:id', requirePermission('teams.manage'), async (req, res) => {
+  const id = parse(uuid, req.params.id);
+  const body = parse(teamSchema, req.body);
+  try {
+    const { rowCount } = await query('UPDATE teams SET name = $2, description = $3 WHERE id = $1', [id, body.name, body.description || null]);
+    if (!rowCount) throw notFound('Team not found');
+  } catch (e) {
+    if (e.code === '23505') throw conflict('There is already a team with this name');
+    throw e;
+  }
+  res.json({ team: await teamWithMembers(id) });
+});
+
+/** Deleting a team removes its shares; its documents stay with their owners. */
+adminRouter.delete('/teams/:id', requirePermission('teams.manage'), async (req, res) => {
+  const team = await teamWithMembers(parse(uuid, req.params.id));
+  await query('DELETE FROM teams WHERE id = $1', [team.id]);
+  await logActivity({ user: req.user, action: 'Team deleted', req, target: { type: 'team', id: team.id, label: team.name } });
+  res.status(204).end();
+});
+
+adminRouter.put('/teams/:id/members', requirePermission('teams.manage'), async (req, res) => {
+  const team = await teamWithMembers(parse(uuid, req.params.id));
+  const { userIds } = parse(z.object({ userIds: z.array(uuid).max(1000) }), req.body);
+  await tx(async (c) => {
+    await c.query('DELETE FROM team_members WHERE team_id = $1', [team.id]);
+    await c.query(
+      'INSERT INTO team_members (team_id, user_id) SELECT $1, id FROM users WHERE id = ANY($2::uuid[])', [team.id, [...new Set(userIds)]]);
+  });
+  await logActivity({ user: req.user, action: 'Team members changed', req, target: { type: 'team', id: team.id, label: team.name }, details: { members: userIds.length } });
+  res.json({ team: await teamWithMembers(team.id) });
+});
+
+/* ------------------------------------------------------------------ documents and activity */
+
+// Overview of every document. Opening one goes through the normal access check.
+adminRouter.get('/documents', requirePermission('documents.view_all'), async (req, res) => {
   const q = String(req.query.q || '').trim().slice(0, 100);
   const status = String(req.query.status || '');
   const { rows } = await query(
     `SELECT d.id, d.title, d.status, d.page_count, d.created_at, d.updated_at, d.completed_at,
-            u.email AS owner_email, u.name AS owner_name,
+            u.email AS owner_email, u.name AS owner_name, t.name AS team_name,
             count(r.id)::int AS recipient_count,
             count(r.id) FILTER (WHERE r.status = 'SIGNED')::int AS signed_count
-       FROM documents d JOIN users u ON u.id = d.owner_id LEFT JOIN recipients r ON r.document_id = d.id
+       FROM documents d JOIN users u ON u.id = d.owner_id LEFT JOIN teams t ON t.id = d.team_id
+       LEFT JOIN recipients r ON r.document_id = d.id
       WHERE ($1 = '' OR d.title ILIKE '%' || $1 || '%' OR u.email ILIKE '%' || $1 || '%')
         AND ($2 = '' OR d.status = $2)
-      GROUP BY d.id, u.id ORDER BY d.created_at DESC LIMIT 500`,
+      GROUP BY d.id, u.id, t.id ORDER BY d.created_at DESC LIMIT 500`,
     [q, status],
   );
   res.json({
     documents: rows.map((d) => ({
       id: d.id, title: d.title, status: d.status, pageCount: d.page_count,
       createdAt: d.created_at, updatedAt: d.updated_at, completedAt: d.completed_at,
-      owner: { email: d.owner_email, name: d.owner_name },
+      owner: { email: d.owner_email, name: d.owner_name }, team: d.team_name,
       recipientCount: d.recipient_count, signedCount: d.signed_count,
     })),
   });
 });
 
 // Everything that happened, newest first: document audit events plus account/admin events.
-// Super admin only.
-adminRouter.get('/activity', async (req, res) => {
-  if (!isSuperAdmin(req.user)) throw forbidden('Only a Super admin can see all activity');
+adminRouter.get('/activity', requirePermission('activity.view_all'), async (req, res) => {
   const params = parse(z.object({
     source: z.enum(['all', 'document', 'account']).default('all'),
     q: z.string().trim().max(100).default(''),
@@ -221,3 +501,20 @@ adminRouter.get('/activity', async (req, res) => {
     nextOffset: more ? params.offset + params.limit : null,
   });
 });
+
+/* ------------------------------------------------------------------ directory (for sharing) */
+
+// People and teams to share documents and templates with. Any signed-in user who may share.
+export const directoryRouter = Router();
+directoryRouter.use(requireAuth, requirePermission('documents.share', 'templates.share', 'teams.manage', 'users.manage'));
+directoryRouter.get('/', async (req, res) => {
+  const [users, teams] = await Promise.all([
+    query('SELECT id, name, email FROM users WHERE disabled_at IS NULL ORDER BY lower(name) LIMIT 2000'),
+    query('SELECT t.id, t.name, (SELECT count(*)::int FROM team_members m WHERE m.team_id = t.id) AS member_count FROM teams t ORDER BY lower(t.name)'),
+  ]);
+  res.json({
+    users: users.rows,
+    teams: teams.rows.map((t) => ({ id: t.id, name: t.name, memberCount: t.member_count })),
+  });
+});
+

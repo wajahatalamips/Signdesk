@@ -3,12 +3,16 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, downloadFile, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
+import ShareModal from '../components/ShareModal.jsx';
 import { StatusBadge } from '../components/Layout.jsx';
 import { STATUS_LABEL } from '../fields.js';
+import { useAuth } from '../auth.jsx';
+import { TypeSelect, TypeBadge } from '../components/DocumentTypes.jsx';
 
 export default function DocumentDetail() {
   const { id } = useParams();
   const nav = useNavigate();
+  const { canAny } = useAuth();
   const [data, setData] = useState(null);
   const [audit, setAudit] = useState(null);
   const [error, setError] = useState('');
@@ -20,7 +24,7 @@ export default function DocumentDetail() {
   const refresh = useCallback(async () => {
     try {
       const d = await api(`/documents/${id}`);
-      if (d.document.status === 'DRAFT' && d.access === 'owner') return nav(`/documents/${id}/edit`, { replace: true });
+      if (d.document.status === 'DRAFT' && d.access.can.edit) return nav(`/documents/${id}/edit`, { replace: true });
       setData(d);
       setAudit(await api(`/documents/${id}/audit`));
     } catch (e) {
@@ -64,8 +68,17 @@ export default function DocumentDetail() {
   };
 
   if (!data) return <div className="page">{error ? <div className="alert error">{error}</div> : <div className="center-block"><div className="spinner" /></div>}</div>;
-  const { document: doc, recipients, fields, owner } = data;
-  const readOnly = data.access !== 'owner';
+  const { document: doc, recipients, fields, owner, team, employee, access } = data;
+  const may = access.can;
+  const canSetType = ['edit', 'manage'].includes(access.level) && canAny('documents.edit', 'documents.send');
+  const setType = async (typeId) => {
+    try { setData(await api(`/documents/${doc.id}/type`, { method: 'PUT', body: { typeId } })); } catch (e) { setError(e.message); }
+  };
+  const VIA = {
+    share: 'shared with you',
+    team: `a document of your team${team ? ` ${team.name}` : ''}`,
+    org: 'organisation-wide access; opening it is recorded in the activity log',
+  };
   const signed = recipients.filter((r) => r.status === 'SIGNED').length;
   const allSignedButNotSealed = doc.status === 'SENT' && signed === recipients.length;
 
@@ -75,15 +88,16 @@ export default function DocumentDetail() {
         <PdfViewer load={load} />
       </div>
       <aside className="detail-side">
-        <Link to="/" className="small">← Documents</Link>
-        {readOnly && (
+        <Link to="/" className="small">← Signing requests</Link>
+        {!access.isOwner && (
           <div className="alert info small">
-            <b>Read-only (Super admin).</b> Owned by {owner?.name} &lt;{owner?.email}&gt;. Your access to this document is recorded in the activity log.
+            <b>{may.send || may.void || may.delete || may.share ? `You can ${access.level}` : 'View only'}</b>
+            {' '}({VIA[access.via]}). Owned by {owner?.name} &lt;{owner?.email}&gt;.
           </div>
         )}
         <h2 className="detail-title">{doc.title}</h2>
         {doc.templateTitle && (
-          <div className="muted small">From template{' '}
+          <div className="muted small">From document{' '}
             {doc.templateId ? <Link to={`/templates/${doc.templateId}/use`}>{doc.templateTitle}</Link> : <>{doc.templateTitle} (deleted)</>}
           </div>
         )}
@@ -96,25 +110,29 @@ export default function DocumentDetail() {
         {error && <div className="alert error">{error}</div>}
 
         <div className="row gap wrap">
-          {doc.hasFinal && (
+          {doc.status === 'DRAFT' && may.send && (
+            <button type="button" className="btn primary" disabled={busy} onClick={() => run(() => api(`/documents/${id}/send`, { method: 'POST' }))}>Create signing links</button>
+          )}
+          {doc.hasFinal && may.download && (
             <button type="button" className="btn primary" onClick={() => downloadFile(`/documents/${id}/file?version=final&download=1`).then(refresh)}>
               Download signed PDF
             </button>
           )}
-          <button type="button" className="btn" onClick={() => downloadFile(`/documents/${id}/file?download=1`)}>Original</button>
-          {!readOnly && allSignedButNotSealed && (
+          {may.download && <button type="button" className="btn" onClick={() => downloadFile(`/documents/${id}/file?download=1`)}>Original</button>}
+          {may.share && <button type="button" className="btn" onClick={() => setConfirm('share')}>Share</button>}
+          {may.send && allSignedButNotSealed && (
             <button type="button" className="btn" disabled={busy} onClick={() => run(() => api(`/documents/${id}/finalize`, { method: 'POST' }))}>Retry sealing</button>
           )}
-          {!readOnly && doc.status === 'SENT' && <button type="button" className="btn danger ghost" onClick={() => setConfirm('void')}>Void</button>}
-          {!readOnly && (
+          {may.void && <button type="button" className="btn danger ghost" onClick={() => setConfirm('void')}>Void</button>}
+          {may.saveAsTemplate && (
             <button type="button" className="btn ghost" disabled={busy} title="Reuse this PDF and field layout for other people"
               onClick={async () => {
                 setBusy(true);
                 try { const t = await api(`/templates/from-document/${id}`, { method: 'POST' }); nav(`/templates/${t.template.id}/edit`); }
                 catch (e) { setError(e.message); setBusy(false); }
-              }}>Save as template</button>
+              }}>Save to Documents</button>
           )}
-          {!readOnly && <button type="button" className="btn danger ghost" onClick={() => setConfirm('delete')}>Delete</button>}
+          {may.delete && <button type="button" className="btn danger ghost" onClick={() => setConfirm('delete')}>Delete</button>}
         </div>
 
         <div className="tabs">
@@ -125,7 +143,7 @@ export default function DocumentDetail() {
 
         {tab === 'signers' && (
           <div className="signer-cards">
-            {!readOnly && doc.status === 'SENT' && <p className="muted small">Share each link only with that person. Anyone with a link can sign as that signer{recipients.some((r) => r.hasAccessCode) ? ' (unless they also need an access code)' : ''}.</p>}
+            {may.send && doc.status === 'SENT' && <p className="muted small">Share each link only with that person. Anyone with a link can sign as that signer{recipients.some((r) => r.hasAccessCode) ? ' (unless they also need an access code)' : ''}.</p>}
             {recipients.map((r, i) => {
               const theirs = fields.filter((f) => f.recipientId === r.id);
               const images = theirs.filter((f) => f.hasImage);
@@ -146,7 +164,7 @@ export default function DocumentDetail() {
                     <div className="link-box">
                       <input className="input" readOnly value={r.link} onFocus={(e) => e.target.select()} />
                       <button type="button" className="btn small" onClick={() => copy(r.link, r.id)}>{copied === r.id ? 'Copied' : 'Copy'}</button>
-                      <button type="button" className="btn small ghost" title="Make a new link; the old one stops working" onClick={() => setConfirm({ regen: r })}>New link</button>
+                      {may.send && <button type="button" className="btn small ghost" title="Make a new link; the old one stops working" onClick={() => setConfirm({ regen: r })}>New link</button>}
                     </div>
                   )}
                   {images.length > 0 && (
@@ -188,6 +206,11 @@ export default function DocumentDetail() {
 
         {tab === 'info' && (
           <dl className="info">
+            <dt>Owner</dt><dd>{owner?.name} <span className="muted small">{owner?.email}</span></dd>
+            <dt>Type</dt><dd>{canSetType ? <TypeSelect className="input compact" value={doc.typeId} onChange={setType} /> : doc.typeId ? <TypeBadge typeId={doc.typeId} /> : <span className="muted">None</span>}</dd>
+            <dt>Team</dt><dd>{team?.name || <span className="muted">None</span>}</dd>
+            {employee && <><dt>Employee</dt><dd><Link to="/employees">{employee.fullName} ({employee.employeeCode})</Link></dd></>}
+            <dt>Your access</dt><dd>{access.isOwner ? 'Owner' : access.level}</dd>
             <dt>Document ID</dt><dd className="mono">{doc.id}</dd>
             <dt>Pages</dt><dd>{doc.pageCount}</dd>
             <dt>Created</dt><dd>{new Date(doc.createdAt).toLocaleString()}</dd>
@@ -199,6 +222,9 @@ export default function DocumentDetail() {
         )}
       </aside>
 
+      {confirm === 'share' && (
+        <ShareModal kind="document" id={id} title={doc.title} owner={owner} onClose={() => setConfirm(null)} onSaved={refresh} />
+      )}
       {confirm === 'void' && (
         <Modal title="Void this document?" onClose={() => setConfirm(null)} footer={(
           <>

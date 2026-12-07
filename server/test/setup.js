@@ -21,3 +21,4 @@ testUrl.pathname = `/${testDb}`;
 process.env.DATABASE_URL = testUrl.toString();
 process.env.STORAGE_DIR = 'storage-test';
 process.env.SUPER_ADMIN_EMAIL = '';
+process.env.AUTH_RATE_LIMIT = '10000'; // the tests register many accounts from one IP

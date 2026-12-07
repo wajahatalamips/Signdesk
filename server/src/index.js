@@ -13,9 +13,11 @@ import { authRouter } from './routes/auth.js';
 import { documentsRouter } from './routes/documents.js';
 import { signRouter } from './routes/sign.js';
 import { meRouter } from './routes/me.js';
-import { adminRouter } from './routes/admin.js';
+import { adminRouter, directoryRouter } from './routes/admin.js';
 import { contactsRouter } from './routes/contacts.js';
 import { templatesRouter } from './routes/templates.js';
+import { employeesRouter } from './routes/employees.js';
+import { documentTypesRouter } from './routes/documentTypes.js';
 import { ensureSuperAdmin } from './auth.js';
 
 export function createApp() {
@@ -61,8 +63,11 @@ export function createApp() {
   app.use('/api/sign', signRouter);
   app.use('/api/me', meRouter);
   app.use('/api/admin', adminRouter);
+  app.use('/api/directory', directoryRouter);
   app.use('/api/contacts', contactsRouter);
   app.use('/api/templates', templatesRouter);
+  app.use('/api/employees', employeesRouter);
+  app.use('/api/document-types', documentTypesRouter);
   app.use('/api', () => { throw notFound('Unknown API route'); });
 
   if (config.serveClient && fs.existsSync(path.join(config.clientDist, 'index.html'))) {

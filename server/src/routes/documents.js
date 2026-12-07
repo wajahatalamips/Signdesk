@@ -5,9 +5,13 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { config } from '../config.js';
 import { query, tx } from '../db.js';
-import { requireAuth, isSuperAdmin } from '../auth.js';
+import { requireAuth, requirePermission } from '../auth.js';
+import {
+  can, documentAccess, documentCapabilities, DOC_LEVEL_NAME, DOCUMENT_LEVEL_SQL, documentLevelParams,
+} from '../services/permissions.js';
 import { logActivity } from '../services/activity.js';
-import { parse, badRequest, notFound, conflict } from '../http.js';
+import { resolveTypeId, typeIdByKey } from './documentTypes.js';
+import { parse, badRequest, notFound, conflict, forbidden } from '../http.js';
 import { logEvent, getEvents, verifyChain } from '../services/audit.js';
 import { inspectPdf } from '../services/pdf.js';
 import { saveFile, readFile, deleteFile, sha256 } from '../services/storage.js';
@@ -27,29 +31,35 @@ const upload = multer({
 const ownerActor = (u) => `${u.name} <${u.email}>`;
 const uuid = z.string().uuid();
 
-/** Load a document owned by the current user or 404. Used for every change. */
-async function ownDocument(req) {
-  const id = parse(uuid, req.params.id);
-  const doc = await loadDocument(id);
-  if (!doc || doc.owner_id !== req.user.id) throw notFound('Document not found');
+/**
+ * Load a document and check the current user's access to it.
+ *   level: the access level needed (1 view, 2 edit, 3 manage)
+ *   perm:  the permission the user's role needs for this action
+ * A document the user can't see at all doesn't exist for them (404). One they can see but not
+ * change this way gives 403. Opening a document only through an organisation-wide permission
+ * (e.g. an Admin or Auditor) is recorded in the activity log when `logAs` is given.
+ */
+async function accessDocument(req, { level = 1, perm, logAs } = {}) {
+  const doc = await loadDocument(parse(uuid, req.params.id));
+  if (!doc) throw notFound('Document not found');
+  const access = await documentAccess(req.user, doc);
+  if (access.level < 1) throw notFound('Document not found');
+  if (access.level < level || (perm && !can(req.user, perm))) {
+    throw forbidden("You don't have permission to do this with this document");
+  }
+  if (logAs && access.via === 'org') {
+    await logActivity({ user: req.user, action: logAs, req, target: { type: 'document', id: doc.id, label: doc.title } });
+  }
+  doc.access = access;
   return doc;
 }
 
-/**
- * Load a document the current user may *read*: their own, or any document for a Super admin
- * (read-only). Super admin access to someone else's document is recorded in the activity log.
- */
-async function readableDocument(req, { logAs } = {}) {
-  const id = parse(uuid, req.params.id);
-  const doc = await loadDocument(id);
-  if (!doc) throw notFound('Document not found');
-  if (doc.owner_id === req.user.id) return doc;
-  if (!isSuperAdmin(req.user)) throw notFound('Document not found');
-  if (logAs) {
-    await logActivity({ user: req.user, action: logAs, req, target: { type: 'document', id: doc.id, label: doc.title } });
-  }
-  return doc;
+/** The team new documents belong to: the one asked for (if the user is in it), else their only team. */
+function teamFor(user, requested) {
+  if (requested && user.team_ids.includes(requested)) return requested;
+  return user.team_ids.length === 1 ? user.team_ids[0] : null;
 }
+export { teamFor };
 
 const publicRecipient = (r, { includeLink = true } = {}) => ({
   id: r.id,
@@ -69,37 +79,63 @@ const publicRecipient = (r, { includeLink = true } = {}) => ({
 });
 
 async function fullDocument(doc, viewer) {
-  const isOwner = !viewer || viewer.id === doc.owner_id;
-  const [recipients, fields, owner] = await Promise.all([
+  const access = doc.access ?? await documentAccess(viewer, doc);
+  const capabilities = documentCapabilities(viewer, doc, access.level);
+  const [recipients, fields, owner, team, employee] = await Promise.all([
     loadRecipients(doc.id),
     loadFields(doc.id),
     query('SELECT id, name, email FROM users WHERE id = $1', [doc.owner_id]).then((r) => r.rows[0]),
+    doc.team_id ? query('SELECT id, name FROM teams WHERE id = $1', [doc.team_id]).then((r) => r.rows[0]) : null,
+    doc.employee_id ? query('SELECT id, employee_code, full_name FROM employees WHERE id = $1', [doc.employee_id]).then((r) => r.rows[0]) : null,
   ]);
   return {
     document: publicDocument(doc),
     owner: owner ? { id: owner.id, name: owner.name, email: owner.email } : null,
-    access: isOwner ? 'owner' : 'read-only',
-    recipients: recipients.map((r) => publicRecipient(r, { includeLink: isOwner })),
+    team: team ?? null,
+    employee: employee ? { id: employee.id, employeeCode: employee.employee_code, fullName: employee.full_name } : null,
+    access: { level: DOC_LEVEL_NAME[access.level], via: access.via, isOwner: access.via === 'owner', can: capabilities },
+    // Signing links let the holder sign as that person: only for people who may send.
+    recipients: recipients.map((r) => publicRecipient(r, { includeLink: capabilities.send })),
     fields: fields.map(publicField),
   };
 }
 
+/**
+ * Every document the user can see, flagged so the app can show "My documents", "Shared with me",
+ * "Team" and (with organisation-wide access) "All".
+ */
 documentsRouter.get('/', async (req, res) => {
   const { rows } = await query(
-    `SELECT d.*,
-            count(r.id)::int AS recipient_count,
-            count(r.id) FILTER (WHERE r.status = 'SIGNED')::int AS signed_count
-       FROM documents d LEFT JOIN recipients r ON r.document_id = d.id
-      WHERE d.owner_id = $1
-      GROUP BY d.id ORDER BY d.created_at DESC`,
-    [req.user.id],
+    `SELECT * FROM (
+       SELECT d.*, o.name AS owner_name, o.email AS owner_email, tm.name AS team_name,
+              ${DOCUMENT_LEVEL_SQL} AS access_level,
+              EXISTS (SELECT 1 FROM document_access a WHERE a.document_id = d.id
+                        AND (a.user_id = $1 OR a.team_id = ANY($2::uuid[]))) AS shared_with_me,
+              (SELECT count(*)::int FROM recipients r WHERE r.document_id = d.id) AS recipient_count,
+              (SELECT count(*)::int FROM recipients r WHERE r.document_id = d.id AND r.status = 'SIGNED') AS signed_count
+         FROM documents d JOIN users o ON o.id = d.owner_id LEFT JOIN teams tm ON tm.id = d.team_id
+     ) x
+     WHERE x.access_level > 0
+     ORDER BY x.updated_at DESC
+     LIMIT 2000`,
+    documentLevelParams(req.user),
   );
   res.json({
-    documents: rows.map((d) => ({ ...publicDocument(d), recipientCount: d.recipient_count, signedCount: d.signed_count })),
+    documents: rows.map((d) => ({
+      ...publicDocument(d),
+      recipientCount: d.recipient_count,
+      signedCount: d.signed_count,
+      owner: { id: d.owner_id, name: d.owner_name, email: d.owner_email },
+      team: d.team_id ? { id: d.team_id, name: d.team_name } : null,
+      access: DOC_LEVEL_NAME[d.access_level],
+      isOwner: d.owner_id === req.user.id,
+      sharedWithMe: d.shared_with_me && d.owner_id !== req.user.id,
+      inMyTeam: !!d.team_id && req.user.team_ids.includes(d.team_id) && d.owner_id !== req.user.id,
+    })),
   });
 });
 
-documentsRouter.post('/', upload.single('file'), async (req, res) => {
+documentsRouter.post('/', requirePermission('documents.create'), upload.single('file'), async (req, res) => {
   if (!req.file) throw badRequest('Attach a PDF file in the "file" field');
   const buf = req.file.buffer;
   if (buf.subarray(0, 5).toString('latin1') !== '%PDF-') throw badRequest('Only PDF files are supported');
@@ -110,26 +146,39 @@ documentsRouter.post('/', upload.single('file'), async (req, res) => {
     if (/encrypted/i.test(String(e?.message))) throw badRequest('Password-protected PDFs are not supported');
     throw badRequest('This file could not be read as a PDF');
   }
+  // An agreement for an employee: linked to them, with the employee already added as the signer.
+  let employee = null;
+  if (req.body.employeeId) {
+    if (!can(req.user, 'employees.manage')) throw forbidden("You can't upload agreements for employees");
+    const id = parse(z.string().uuid(), req.body.employeeId);
+    employee = (await query('SELECT * FROM employees WHERE id = $1', [id])).rows[0];
+    if (!employee) throw notFound('Employee not found');
+  }
+  let typeId = await resolveTypeId(req.body.typeId);
+  if (typeId === undefined && employee) typeId = await typeIdByKey('EMPLOYEE_AGREEMENT');
   const title = String(req.body.title || req.file.originalname || 'Untitled').replace(/\.pdf$/i, '').slice(0, 200) || 'Untitled';
   const rel = await saveFile('documents', 'pdf', buf);
   const hash = sha256(buf);
   const doc = await tx(async (c) => {
     const { rows } = await c.query(
-      `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256)
-       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-      [req.user.id, title, pageCount, rel, hash],
+      `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256, team_id, employee_id, type_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [req.user.id, title, pageCount, rel, hash, teamFor(req.user, req.body.teamId), employee?.id ?? null, typeId ?? null],
     );
+    if (employee) {
+      await c.query('INSERT INTO recipients (document_id, name, email, sort_order) VALUES ($1,$2,$3,1)', [rows[0].id, employee.full_name, employee.email]);
+    }
     await logEvent({
       documentId: rows[0].id, actor: ownerActor(req.user), action: 'Document uploaded', req,
-      details: { pages: pageCount, sha256: hash },
+      details: { pages: pageCount, sha256: hash, ...(employee ? { employee: employee.employee_code } : {}) },
     }, c);
     return rows[0];
   });
-  res.status(201).json(await fullDocument(doc));
+  res.status(201).json(await fullDocument(doc, req.user));
 });
 
 documentsRouter.get('/:id', async (req, res) => {
-  res.json(await fullDocument(await readableDocument(req, { logAs: 'Super admin viewed document' }), req.user));
+  res.json(await fullDocument(await accessDocument(req, { logAs: 'Viewed document (organisation access)' }), req.user));
 });
 
 export const FIELD_TYPES = ['SIGNATURE', 'INITIALS', 'THUMBPRINT', 'DATE', 'NAME', 'TEXT', 'CHECKBOX'];
@@ -137,6 +186,7 @@ const frac = z.number().min(0).max(1);
 const setupSchema = z.object({
   title: z.string().trim().min(1).max(200),
   signingOrder: z.boolean(),
+  typeId: z.string().uuid().optional().nullable(),
   recipients: z.array(z.object({
     key: z.string().min(1).max(64),       // existing recipient id, or a client-side temporary key
     name: z.string().trim().min(1).max(120),
@@ -186,11 +236,26 @@ const prefill = (f) => {
   return [v, !!(v && f.locked)];
 };
 
+/** Change a document's type. Only a label, so allowed in any status for people who can edit or manage it. */
+documentsRouter.put('/:id/type', async (req, res) => {
+  const doc = await accessDocument(req, { level: 2 });
+  if (!can(req.user, 'documents.edit') && !can(req.user, 'documents.send')) throw forbidden("You can't change this document");
+  const typeId = await resolveTypeId(req.body?.typeId ?? null);
+  if (typeId === (doc.type_id ?? null)) return res.json(await fullDocument(doc, req.user));
+  const name = typeId ? (await query('SELECT name FROM document_types WHERE id = $1', [typeId])).rows[0].name : null;
+  await tx(async (c) => {
+    await c.query('UPDATE documents SET type_id = $2, updated_at = now() WHERE id = $1', [doc.id, typeId]);
+    await logEvent({ documentId: doc.id, actor: ownerActor(req.user), action: 'Document type changed', req, details: { type: name } }, c);
+  });
+  res.json(await fullDocument(await loadDocument(doc.id), req.user));
+});
+
 /** Replace recipients and fields of a draft in one go. */
 documentsRouter.put('/:id/setup', async (req, res) => {
-  const doc = await ownDocument(req);
+  const doc = await accessDocument(req, { level: 2, perm: 'documents.edit' });
   if (doc.status !== 'DRAFT') throw conflict('Only drafts can be edited');
   const body = parse(setupSchema, req.body);
+  const typeId = await resolveTypeId(body.typeId);
   const keys = new Set(body.recipients.map((r) => r.key));
   if (keys.size !== body.recipients.length) throw badRequest('Duplicate recipient keys');
   for (const f of body.fields) {
@@ -207,7 +272,8 @@ documentsRouter.put('/:id/setup', async (req, res) => {
     const idByKey = new Map();
     for (const [i, r] of body.recipients.entries()) {
       const codeHash = r.accessCode === undefined ? undefined : r.accessCode === '' ? null : await bcrypt.hash(r.accessCode, 10);
-      const contactId = await resolveContact(c, req.user.id, r);
+      // Signers' contacts live in the document owner's contact book, whoever edits the draft.
+      const contactId = await resolveContact(c, doc.owner_id, r);
       if (existing.includes(r.key)) {
         await c.query(
           `UPDATE recipients SET name = $2, email = $3, sort_order = $4, color = COALESCE($5, color),
@@ -233,15 +299,16 @@ documentsRouter.put('/:id/setup', async (req, res) => {
           f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, ['NAME', 'DATE', 'TEXT'].includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)],
       );
     }
-    await c.query('UPDATE documents SET title = $2, signing_order = $3, updated_at = now() WHERE id = $1',
-      [doc.id, body.title, body.signingOrder]);
+    await c.query(`UPDATE documents SET title = $2, signing_order = $3,
+                     type_id = CASE WHEN $4 THEN $5::uuid ELSE type_id END, updated_at = now() WHERE id = $1`,
+      [doc.id, body.title, body.signingOrder, typeId !== undefined, typeId ?? null]);
   });
-  res.json(await fullDocument(await loadDocument(doc.id)));
+  res.json(await fullDocument(await loadDocument(doc.id), req.user));
 });
 
 /** Activate the document and create a signing link per recipient. */
 documentsRouter.post('/:id/send', async (req, res) => {
-  const doc = await ownDocument(req);
+  const doc = await accessDocument(req, { level: 2, perm: 'documents.send' });
   if (doc.status !== 'DRAFT') throw conflict('This document has already been sent');
   const recipients = await loadRecipients(doc.id);
   const fields = await loadFields(doc.id);
@@ -259,12 +326,12 @@ documentsRouter.post('/:id/send', async (req, res) => {
       details: { signers: recipients.map((r) => r.name), signingOrder: doc.signing_order },
     }, c);
   });
-  res.json(await fullDocument(await loadDocument(doc.id)));
+  res.json(await fullDocument(await loadDocument(doc.id), req.user));
 });
 
 /** Replace a signer's link (e.g. if it was shared with the wrong person). The old link stops working. */
 documentsRouter.post('/:id/recipients/:rid/regenerate-link', async (req, res) => {
-  const doc = await ownDocument(req);
+  const doc = await accessDocument(req, { level: 2, perm: 'documents.send' });
   if (doc.status !== 'SENT') throw conflict('Links can only be changed while the document is out for signing');
   const rid = parse(uuid, req.params.rid);
   const { rows } = await query(
@@ -273,11 +340,11 @@ documentsRouter.post('/:id/recipients/:rid/regenerate-link', async (req, res) =>
   );
   if (!rows[0]) throw notFound('Signer not found or has already signed');
   await logEvent({ documentId: doc.id, recipientId: rid, actor: ownerActor(req.user), action: `Signing link replaced for ${rows[0].name}`, req });
-  res.json(await fullDocument(doc));
+  res.json(await fullDocument(doc, req.user));
 });
 
 documentsRouter.post('/:id/void', async (req, res) => {
-  const doc = await ownDocument(req);
+  const doc = await accessDocument(req, { level: 3, perm: 'documents.void' });
   if (doc.status !== 'SENT') throw conflict('Only documents out for signing can be voided');
   const reason = parse(z.object({ reason: z.string().max(500).optional() }), req.body ?? {}).reason;
   await tx(async (c) => {
@@ -285,20 +352,20 @@ documentsRouter.post('/:id/void', async (req, res) => {
     await c.query('UPDATE recipients SET token = NULL WHERE document_id = $1', [doc.id]);
     await logEvent({ documentId: doc.id, actor: ownerActor(req.user), action: 'Document voided', req, details: { reason } }, c);
   });
-  res.json(await fullDocument(await loadDocument(doc.id)));
+  res.json(await fullDocument(await loadDocument(doc.id), req.user));
 });
 
 /** Retry sealing if it failed earlier (all signed but not yet completed). */
 documentsRouter.post('/:id/finalize', async (req, res) => {
-  const doc = await ownDocument(req);
+  const doc = await accessDocument(req, { level: 2, perm: 'documents.send' });
   if (doc.status !== 'SENT') throw conflict('Nothing to finalize');
   const done = await finalizeIfComplete(doc.id);
   if (!done) throw conflict('Not every signer has signed yet');
-  res.json(await fullDocument(await loadDocument(doc.id)));
+  res.json(await fullDocument(await loadDocument(doc.id), req.user));
 });
 
 documentsRouter.delete('/:id', async (req, res) => {
-  const doc = await ownDocument(req);
+  const doc = await accessDocument(req, { level: 3, perm: 'documents.delete' });
   const images = (await query('SELECT value_file FROM fields WHERE document_id = $1 AND value_file IS NOT NULL', [doc.id])).rows;
   await query('DELETE FROM documents WHERE id = $1', [doc.id]);
   for (const f of [doc.original_file, doc.final_file, ...images.map((i) => i.value_file)].filter(Boolean)) {
@@ -308,7 +375,11 @@ documentsRouter.delete('/:id', async (req, res) => {
 });
 
 documentsRouter.get('/:id/file', async (req, res) => {
-  const doc = await readableDocument(req, { logAs: req.query.download ? 'Super admin downloaded document' : null });
+  const download = !!req.query.download;
+  const doc = await accessDocument(req, {
+    perm: download ? 'documents.download' : undefined,
+    logAs: download ? 'Downloaded document (organisation access)' : null,
+  });
   const wantFinal = req.query.version === 'final';
   if (wantFinal && !doc.final_file) throw notFound('The signed PDF is not ready yet');
   const buf = await readFile(wantFinal ? doc.final_file : doc.original_file);
@@ -323,7 +394,7 @@ documentsRouter.get('/:id/file', async (req, res) => {
 });
 
 documentsRouter.get('/:id/fields/:fid/image', async (req, res) => {
-  const doc = await readableDocument(req);
+  const doc = await accessDocument(req);
   const fid = parse(uuid, req.params.fid);
   const { rows } = await query('SELECT value_file FROM fields WHERE id = $1 AND document_id = $2', [fid, doc.id]);
   if (!rows[0]?.value_file) throw notFound();
@@ -333,7 +404,7 @@ documentsRouter.get('/:id/fields/:fid/image', async (req, res) => {
 });
 
 documentsRouter.get('/:id/audit', async (req, res) => {
-  const doc = await readableDocument(req);
+  const doc = await accessDocument(req);
   const events = await getEvents(doc.id);
   res.json({
     integrity: verifyChain(doc.id, events),
@@ -343,3 +414,83 @@ documentsRouter.get('/:id/audit', async (req, res) => {
     })),
   });
 });
+
+/* ---------------------------------------------------------------- sharing */
+
+const LEVELS = ['view', 'edit', 'manage'];
+
+/** Who has access to a document besides its owner, and which team it belongs to. */
+documentsRouter.get('/:id/access', async (req, res) => {
+  const doc = await accessDocument(req);
+  res.json(await accessList('document_access', 'document_id', doc.id, doc.team_id));
+});
+
+/** Replace the document's team and shares. Needs Manage access and the documents.share permission. */
+documentsRouter.put('/:id/access', async (req, res) => {
+  const doc = await accessDocument(req, { level: 3, perm: 'documents.share' });
+  const body = parse(z.object({
+    teamId: z.string().uuid().nullable(),
+    shares: z.array(shareSchema(LEVELS)).max(200),
+  }), req.body);
+  const shares = await validateShares(body.shares, doc.owner_id, body.teamId);
+  await tx(async (c) => {
+    await c.query('UPDATE documents SET team_id = $2, updated_at = now() WHERE id = $1', [doc.id, body.teamId]);
+    await c.query('DELETE FROM document_access WHERE document_id = $1', [doc.id]);
+    for (const sh of shares) {
+      await c.query(
+        'INSERT INTO document_access (document_id, user_id, team_id, level, granted_by) VALUES ($1,$2,$3,$4,$5)',
+        [doc.id, sh.userId ?? null, sh.teamId ?? null, sh.level, req.user.id]);
+    }
+    await logEvent({
+      documentId: doc.id, actor: ownerActor(req.user), action: 'Access changed', req,
+      details: { team: shares.teamName ?? null, shares: shares.map((sh) => `${sh.label}: ${sh.level}`) },
+    }, c);
+  });
+  res.json(await accessList('document_access', 'document_id', doc.id, body.teamId));
+});
+
+export const shareSchema = (levels) => z.object({
+  userId: z.string().uuid().optional(),
+  teamId: z.string().uuid().optional(),
+  level: z.enum(levels),
+}).refine((s) => !!s.userId !== !!s.teamId, 'Each share is for one person or one team');
+
+/**
+ * Check that shared-with users and teams exist (users active, not the owner) and that no one is
+ * listed twice. Returns the shares with a display label; .teamName is the document team's name.
+ */
+export async function validateShares(shares, ownerId, teamId) {
+  const userIds = shares.filter((s) => s.userId).map((s) => s.userId);
+  const teamIds = [...shares.filter((s) => s.teamId).map((s) => s.teamId), ...(teamId ? [teamId] : [])];
+  if (new Set(userIds).size !== userIds.length) throw badRequest('A person is listed twice');
+  if (userIds.includes(ownerId)) throw badRequest('The owner already has full access');
+  const users = new Map((await query('SELECT id, name, email FROM users WHERE id = ANY($1::uuid[]) AND disabled_at IS NULL', [userIds])).rows.map((u) => [u.id, u]));
+  const teams = new Map((await query('SELECT id, name FROM teams WHERE id = ANY($1::uuid[])', [teamIds])).rows.map((t) => [t.id, t]));
+  const out = shares.map((sh) => {
+    if (sh.userId && !users.has(sh.userId)) throw badRequest('A person you shared with no longer has an active account');
+    if (sh.teamId && !teams.has(sh.teamId)) throw badRequest('A team you shared with no longer exists');
+    return { ...sh, label: sh.userId ? users.get(sh.userId).email : `team ${teams.get(sh.teamId).name}` };
+  });
+  const teamShares = shares.filter((s) => s.teamId).map((s) => s.teamId);
+  if (new Set(teamShares).size !== teamShares.length) throw badRequest('A team is listed twice');
+  if (teamId && !teams.has(teamId)) throw badRequest('That team no longer exists');
+  out.teamName = teamId ? teams.get(teamId).name : null;
+  return out;
+}
+
+export async function accessList(table, idCol, id, teamId) {
+  const { rows } = await query(
+    `SELECT a.id, a.level, a.user_id, a.team_id, u.name AS user_name, u.email AS user_email, t.name AS team_name
+       FROM ${table} a LEFT JOIN users u ON u.id = a.user_id LEFT JOIN teams t ON t.id = a.team_id
+      WHERE a.${idCol} = $1 ORDER BY t.name NULLS LAST, u.name`, [id]);
+  const team = teamId ? (await query('SELECT id, name FROM teams WHERE id = $1', [teamId])).rows[0] ?? null : null;
+  return {
+    team,
+    shares: rows.map((r) => ({
+      id: r.id,
+      level: r.level,
+      user: r.user_id ? { id: r.user_id, name: r.user_name, email: r.user_email } : null,
+      team: r.team_id ? { id: r.team_id, name: r.team_name } : null,
+    })),
+  };
+}
