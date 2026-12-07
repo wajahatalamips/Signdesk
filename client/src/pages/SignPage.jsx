@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { openedFromApp } from '../lib/signerApp.js';
+import { getSession as getAppSession, openedFromApp } from '../lib/signerApp.js';
 import { api, downloadFile, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
@@ -41,7 +41,12 @@ export default function SignPage() {
   const [notice, setNotice] = useState('');
   const [filledFromSaved, setFilledFromSaved] = useState(0);
 
-  const headers = useMemo(() => (code ? { 'X-Access-Code': code } : {}), [code]);
+  // Opened from the signer app: send its session so the audit trail records who unlocked the app.
+  const headers = useMemo(() => {
+    const h = code ? { 'X-Access-Code': code } : {};
+    const app = openedFromApp() ? getAppSession() : null;
+    return app ? { ...h, 'X-Signer-App': app.token } : h;
+  }, [code]);
 
   const loadInfo = useCallback(async (accessCode = code) => {
     try {

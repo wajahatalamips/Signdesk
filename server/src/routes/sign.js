@@ -9,6 +9,7 @@ import { saveFile, readFile } from '../services/storage.js';
 import { decodePng } from '../services/images.js';
 import { loadRecipients, loadFields, publicField, finalizeIfComplete } from '../services/documents.js';
 import { contactForSigner, loadSavedValues, saveSignerValues, deleteFiles } from '../services/savedValues.js';
+import { findSignerSession } from './signerApp.js';
 
 // Public routes, authorised only by the random token in the signing link
 // (plus the optional access code set by the sender).
@@ -40,6 +41,21 @@ async function loadSigner(req, res, next) {
   }
   req.signer = signer;
   next();
+}
+
+/**
+ * When the signer uses the signer app, the audit trail records the employee and the staff member
+ * who unlocked the app. The app sends its session token; it must belong to this signer.
+ */
+async function signerAppDetails(req, s) {
+  const session = await findSignerSession(String(req.get('x-signer-app') || ''));
+  if (!session) return undefined;
+  const same = s.employee_id ? s.employee_id === session.id : !!(s.email && session.email && s.email.toLowerCase() === session.email.toLowerCase());
+  if (!same) return undefined;
+  return {
+    employee: { code: session.employee_code, name: session.full_name, cnic: session.cnic },
+    unlockedBy: { name: session.unlocked_by_name, email: session.unlocked_by_email },
+  };
 }
 
 const actor = (s) => `${s.name}${s.email ? ` <${s.email}>` : ''}`;
@@ -156,6 +172,7 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
   const saved = [];
   for (const u of updates) saved.push({ ...u, file: u.image ? await saveFile('images', 'png', u.image) : null });
 
+  const signerApp = await signerAppDetails(req, s);
   const thumbprints = saved.filter((u) => u.f.type === 'THUMBPRINT' && u.file).map((u) => u.meta ?? {});
   const savedDetails = await tx(async (c) => {
     // Re-check status inside the transaction to avoid double submission.
@@ -180,6 +197,7 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
         signatureMethods: saved.filter((u) => u.file && u.f.type !== 'THUMBPRINT').map((u) => ({ type: u.f.type, method: u.meta?.method ?? 'draw' })),
         consent: true,
         savedDetails: body.saveDetails,
+        signerApp,
       },
     }, c);
     if (body.saveDetails === 'none') return null;
@@ -202,10 +220,11 @@ signRouter.post('/:token/decline', loadSigner, async (req, res) => {
   const s = req.signer;
   if (s.doc_status !== 'SENT' || !['PENDING', 'VIEWED'].includes(s.status)) throw conflict('This document can no longer be declined');
   const { reason } = parse(z.object({ reason: z.string().trim().max(500).optional() }), req.body ?? {});
+  const signerApp = await signerAppDetails(req, s);
   await tx(async (c) => {
     await c.query(`UPDATE recipients SET status = 'DECLINED', decline_reason = $2, signer_ip = $3 WHERE id = $1`, [s.id, reason || null, req.ip]);
     await c.query(`UPDATE documents SET status = 'DECLINED', updated_at = now() WHERE id = $1`, [s.document_id]);
-    await logEvent({ documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Signer declined', req, details: { reason } }, c);
+    await logEvent({ documentId: s.document_id, recipientId: s.id, actor: actor(s), action: 'Signer declined', req, details: { reason, signerApp } }, c);
   });
   res.json({ ok: true });
 });

@@ -564,3 +564,9 @@ button.sa-doc:disabled { opacity: .7; cursor: default; }
 @media (pointer: coarse) { .touch-only { display: inline-flex; } }
 /* Small square thumbprint boxes: let the label wrap instead of being cut off */
 .sign-field.type-thumbprint .sign-field-cta { white-space: normal; text-align: center; line-height: 1.1; padding: 0 2px; font-size: clamp(8px, calc(var(--fh) * .2), 13px); overflow-wrap: anywhere; }
+
+/* Signer-app access code input (Admin → Users) */
+.row-inline { display: flex; gap: 8px; align-items: center; }
+.row-inline > .input { flex: 1; min-width: 0; }
+.code-input { font-family: ui-monospace, Consolas, monospace; letter-spacing: .08em; }
+.field-hint { font-weight: 400; }

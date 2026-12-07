@@ -33,6 +33,7 @@ export const PERMISSIONS = [
   // Employees
   { key: 'employees.view', group: 'Employees', label: 'See employees and their agreements' },
   { key: 'employees.manage', group: 'Employees', label: 'Add and edit employees, upload their agreements' },
+  { key: 'signer_app.unlock', group: 'Employees', label: 'Unlock the signer app for an employee with their own access code' },
   // Administration
   { key: 'users.manage', group: 'Administration', label: 'Create, disable and reset passwords of users' },
   { key: 'users.delete', group: 'Administration', label: 'Delete user accounts' },
@@ -54,17 +55,17 @@ export const SYSTEM_ROLES = {
   ADMIN: {
     name: 'Admin',
     description: 'Manages users, teams, roles and employees, and can open every document. Sends documents like a Sender and manages documents of teams they are in.',
-    permissions: [...SENDER, 'documents.view_all', 'team_documents.view', 'team_documents.manage', 'employees.view', 'employees.manage', 'document_types.manage', 'users.manage', 'teams.manage', 'roles.manage'],
+    permissions: [...SENDER, 'documents.view_all', 'team_documents.view', 'team_documents.manage', 'employees.view', 'employees.manage', 'signer_app.unlock', 'document_types.manage', 'users.manage', 'teams.manage', 'roles.manage'],
   },
   AUDITOR: {
     name: 'Auditor',
     description: 'Read-only access to every document, audit trail, the activity log and the employee list.',
-    permissions: ['documents.view_all', 'documents.download', 'activity.view_all', 'employees.view'],
+    permissions: ['documents.view_all', 'documents.download', 'activity.view_all', 'employees.view', 'signer_app.unlock'],
   },
   MANAGER: {
     name: 'Manager',
     description: "A Sender who can also view and manage all of their teams' documents, and manages employees and their agreements.",
-    permissions: [...SENDER, 'team_documents.view', 'team_documents.manage', 'employees.view', 'employees.manage'],
+    permissions: [...SENDER, 'team_documents.view', 'team_documents.manage', 'employees.view', 'employees.manage', 'signer_app.unlock'],
   },
   SENDER: { name: 'Sender', description: 'Uploads PDFs, prepares and sends documents, creates templates.', permissions: SENDER },
   TEMPLATE_SENDER: {

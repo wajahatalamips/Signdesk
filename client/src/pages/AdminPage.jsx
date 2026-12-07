@@ -143,7 +143,7 @@ function UsersTab({ onChange }) {
         <div className="table-wrap">
           <table className="table">
             <thead>
-              <tr><th>User</th><th>Role</th><th>Teams</th><th>Status</th><th>Documents</th><th>Last sign-in</th><th /></tr>
+              <tr><th>User</th><th>Role</th><th>Teams</th><th>Status</th><th>App code</th><th>Documents</th><th>Last sign-in</th><th /></tr>
             </thead>
             <tbody>
               {users.map((u) => (
@@ -167,9 +167,18 @@ function UsersTab({ onChange }) {
                     {can('teams.manage') && teams && <> <button type="button" className="btn small ghost" onClick={() => setModal({ type: 'teams', user: u })}>Change</button></>}
                   </td>
                   <td>{u.disabled ? <span className="badge status-declined">Disabled</span> : <span className="badge status-completed">Active</span>}</td>
+                  <td className="small">
+                    {u.accessCode.set
+                      ? <span className="badge status-completed" title={u.accessCode.setAt ? `Set ${new Date(u.accessCode.setAt).toLocaleDateString()}` : undefined}>Set</span>
+                      : u.permissions.includes(UNLOCK) ? <span className="muted">Not set</span>
+                      : <span className="muted" title="Their role can't unlock the signer app">—</span>}
+                  </td>
                   <td>{u.documentCount}{u.templateCount ? <span className="muted small"> · {plural(u.templateCount, 'template')}</span> : null}</td>
                   <td className="muted small">{u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : 'Never'}</td>
                   <td className="actions">
+                    {can('users.manage') && (canManage(u) || u.id === me.id) && (u.permissions.includes(UNLOCK) || u.accessCode.set) && (
+                      <button type="button" className="btn small ghost" onClick={() => setModal({ type: 'code', user: u })}>Access code</button>
+                    )}
                     {canManage(u) && (
                       <>
                         <button type="button" className="btn small ghost" onClick={() => setModal({ type: 'password', user: u })}>Reset password</button>
@@ -193,6 +202,10 @@ function UsersTab({ onChange }) {
         <CreateUserModal roles={assignable} teams={can('teams.manage') ? teams || [] : []} onClose={() => setModal(null)} onCreated={() => { setModal(null); load(); onChange(); }} />
       )}
       {modal?.type === 'password' && <ResetPasswordModal user={modal.user} onClose={() => setModal(null)} />}
+      {modal?.type === 'code' && (
+        <AccessCodeModal user={modal.user} onClose={() => setModal(null)}
+          onSaved={(user) => { setModal(null); setUsers((list) => list.map((x) => (x.id === user.id ? { ...x, ...user, documentCount: x.documentCount, templateCount: x.templateCount } : x))); }} />
+      )}
       {modal?.type === 'role' && (
         <Confirm
           title={`Make ${modal.user.name} ${modal.role.name}?`}
@@ -257,6 +270,8 @@ function CreateUserModal({ roles, teams, onClose, onCreated }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [teamIds, setTeamIds] = useState([]);
+  const [code, setCode] = useState('');
+  const [roleId, setRoleId] = useState(null);
   const defaultRole = roles.find((r) => r.key === 'SENDER')?.id || roles[0]?.id;
   const submit = async (e) => {
     e.preventDefault();
@@ -266,7 +281,7 @@ function CreateUserModal({ roles, teams, onClose, onCreated }) {
     try {
       await api('/admin/users', {
         method: 'POST',
-        body: { name: f.get('name'), email: f.get('email'), password: f.get('password'), roleId: f.get('roleId'), teamIds },
+        body: { name: f.get('name'), email: f.get('email'), password: f.get('password'), roleId: f.get('roleId'), teamIds, accessCode: code },
       });
       onCreated();
     } catch (err) {
@@ -282,15 +297,79 @@ function CreateUserModal({ roles, teams, onClose, onCreated }) {
         <label className="field-label">Temporary password<input className="input" name="password" type="text" minLength={8} required autoComplete="off" /></label>
         <p className="muted small">Share it with them securely and ask them to change it under My account.</p>
         <label className="field-label">Role
-          <select className="input" name="roleId" defaultValue={defaultRole}>
+          <select className="input" name="roleId" defaultValue={defaultRole} onChange={(e) => setRoleId(e.target.value)}>
             {roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
           </select>
         </label>
         {teams.length > 0 && <div className="field-label">Teams<TeamChecks teams={teams} value={teamIds} onChange={setTeamIds} /></div>}
+        {roles.find((r) => r.id === (roleId || defaultRole))?.permissions.includes(UNLOCK) && (
+          <CodeInput label="Signer app access code (optional)" value={code} onChange={setCode} />
+        )}
         {error && <div className="alert error">{error}</div>}
         <div className="modal-foot flush">
           <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
           <button className="btn primary" disabled={busy}>{busy ? 'Creating…' : 'Create user'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+const UNLOCK = 'signer_app.unlock';
+const MIN_CODE = 6;
+/** A random 6-digit code (crypto-random). */
+const randomCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
+
+function CodeInput({ label, value, onChange, autoFocus, required }) {
+  return (
+    <label className="field-label">{label}
+      <div className="row-inline">
+        <input className="input code-input" value={value} onChange={(e) => onChange(e.target.value)} minLength={MIN_CODE} maxLength={32}
+          required={required} autoFocus={autoFocus} autoComplete="off" placeholder={`At least ${MIN_CODE} characters`} />
+        <button type="button" className="btn ghost" onClick={() => onChange(randomCode())}>Generate</button>
+      </div>
+      <span className="muted small field-hint">They type it in the signer app to unlock it for an employee. Each person's code is different.</span>
+    </label>
+  );
+}
+
+/**
+ * A staff member's signer-app access code. With it they unlock the app for an employee
+ * (the employee enters their CNIC, they enter this code). Users ask an admin to change it.
+ */
+function AccessCodeModal({ user, onClose, onSaved }) {
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const canUnlock = user.permissions.includes(UNLOCK);
+  const save = async (accessCode) => {
+    setBusy(true);
+    setError('');
+    try {
+      const d = await api(`/admin/users/${user.id}/access-code`, { method: 'PUT', body: { accessCode } });
+      onSaved(d.user);
+    } catch (err) {
+      setError(err.body?.details?.[0]?.message || err.message);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`Signer app access code for ${user.name}`} onClose={onClose}>
+      <form className="form" onSubmit={(e) => { e.preventDefault(); save(code); }}>
+        <p className="muted small">
+          {user.accessCode.set
+            ? <>A code was set{user.accessCode.setAt ? ` on ${new Date(user.accessCode.setAt).toLocaleDateString()}` : ''}. Codes can't be shown again; set a new one if it's forgotten.</>
+            : 'No code yet.'}
+          {!canUnlock && <> <b>Their role can't unlock the signer app</b>, so the code does nothing until their role gets the "Unlock the signer app" permission.</>}
+        </p>
+        <CodeInput label={user.accessCode.set ? 'New access code' : 'Access code'} value={code} onChange={setCode} autoFocus required />
+        <p className="muted small">Tell them the code in person. A new code ends the app sessions they unlocked.</p>
+        {error && <div className="alert error">{error}</div>}
+        <div className="modal-foot flush">
+          {user.accessCode.set && <button type="button" className="btn ghost danger" disabled={busy} onClick={() => save('')}>Remove code</button>}
+          <div className="spacer" />
+          <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
+          <button className="btn primary" disabled={busy || code.trim().length < MIN_CODE}>Save code</button>
         </div>
       </form>
     </Modal>

@@ -57,6 +57,7 @@ export const publicUser = (u) => ({
   role: { id: u.role_id, key: u.role_key ?? null, name: u.role_name },
   permissions: [...(u.permissions ?? [])],
   teamIds: u.team_ids ?? [],
+  accessCodeSetAt: u.access_code_set_at ?? null,
   createdAt: u.created_at,
 });
 

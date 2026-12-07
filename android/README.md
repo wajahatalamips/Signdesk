@@ -2,10 +2,11 @@
 
 A small Android app for people who sign. It opens the SignDesk server's signer pages:
 
-1. **Enter your CNIC** → 2. **Enter your access code** → 3. **Documents to sign** → tap one → sign it.
+1. The employee enters **their CNIC** → 2. a staff member enters **their own access code** → 3. **the employee's
+documents to sign** → tap one → sign it.
 
-The access code is set by an admin on the **Employees** page (**Set access code**). After signing, **Back to my
-documents** returns to the list. The app signs out after 5 minutes without a tap, so shared tablets are safe.
+Staff access codes are set by an admin in **Admin → Users → Access code**. After signing, **Back to my documents**
+returns to the list. The app signs out after 5 minutes without a tap, so shared tablets are safe.
 
 ## Build
 

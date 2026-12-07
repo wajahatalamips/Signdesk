@@ -158,6 +158,8 @@ async function appendCertificate(pdfDoc, { document, recipients, fields, events 
   for (const e of events) {
     const when = new Date(e.created_at).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
     text(`${when}  |  ${e.action}  |  ${e.actor}${e.ip ? `  |  IP ${e.ip}` : ''}`, { size: 8 });
+    const app = e.details?.signerApp;
+    if (app) text(`      In the signer app, unlocked by ${app.unlockedBy?.name ?? 'unknown'}${app.unlockedBy?.email ? ` <${app.unlockedBy.email}>` : ''}${app.employee ? `; employee ${app.employee.code}, CNIC ${app.employee.cnic}` : ''}`, { size: 7, color: rgb(0.35, 0.35, 0.35) });
   }
   y -= 4;
   text(`Audit chain head: ${events.at(-1)?.hash ?? 'n/a'}`, { size: 7, color: rgb(0.4, 0.4, 0.4) });

@@ -197,6 +197,9 @@ export default function DocumentDetail() {
                 <li key={e.id}>
                   <div><b>{e.action}</b></div>
                   <div className="small">{e.actor}</div>
+                  {e.details?.signerApp && (
+                    <div className="small">In the signer app, unlocked by <b>{e.details.signerApp.unlockedBy?.name}</b>{e.details.signerApp.employee ? ` · employee ${e.details.signerApp.employee.code}` : ''}</div>
+                  )}
                   <div className="muted small">{new Date(e.createdAt).toLocaleString()}{e.ip ? ` · ${e.ip}` : ''}</div>
                 </li>
               ))}

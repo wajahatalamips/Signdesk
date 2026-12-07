@@ -122,18 +122,28 @@ Documents and signing requests can have a **type**: Employee Agreement, Offer Le
 
 ## Signer app (Android)
 
-Employees can sign on an Android phone or tablet with the **SignDesk Signer** app (`android/`, see
-[android/README.md](android/README.md)), or in any browser at `/app`:
+Employees sign on an Android phone or tablet with the **SignDesk Signer** app (`android/`, see
+[android/README.md](android/README.md)), or in any browser at `/app`. A staff member unlocks it for them:
 
-1. **Enter your CNIC**, then 2. **the access code**, then 3. **the list of documents waiting for them**; tap one to sign it.
+1. The employee enters **their CNIC**.
+2. A staff member enters **their own access code**.
+3. The employee sees **their documents waiting for a signature**, and taps one to sign it.
 
-- **Access codes:** set on the **Employees** page (**Set access code**, or when adding the employee). At least 4
-  characters, stored hashed. Five wrong codes lock the app for that employee for 15 minutes; setting a new code unlocks
-  it. A new or removed code signs the employee out on every device.
+- **Who can unlock:** anyone whose role has the **Unlock the signer app** permission. Super admin, Admin, Manager and
+  Auditor have it; custom roles can be given it.
+- **Access codes:** an admin sets each staff member's code in **Admin → Users → Access code** (or when creating the
+  user), and can generate a random 6-digit one. Codes are at least 6 characters and different for everyone. Users
+  can't set their own; **My account** shows whether they have one, and they ask an admin to change it. Codes are stored
+  as a keyed hash, so changing `JWT_SECRET` invalidates every access code.
+- **Audit trail:** a signature made in the app records the employee and the staff member who unlocked it, in the
+  document's audit trail and on the certificate page of the signed PDF. The activity log records every unlock.
+- **Wrong codes:** five wrong codes for a CNIC lock it for 15 minutes. Someone with `employees.manage` can lift the
+  lock early with **Unlock app** on the Employees page.
+- **Sessions** last up to 2 hours, and the app signs out after 5 minutes without a tap. A session also ends when the
+  staff member who unlocked it gets a new code, is disabled or deleted, or loses the permission.
 - **Which documents appear:** sent documents where the employee is a signer: agreements uploaded from the Employees
   page, and any document whose signer email matches the employee's email. With signing order, a document shows
   "Waiting for … to sign first" until it's their turn. Signed documents are listed under **Signed**.
-- **Sessions** last up to 12 hours, and the app signs out after 5 minutes without a tap (shared tablets).
 - **Thumbprints in the app:** a ZKTeco USB scanner on the tablet (once ZKTeco's SDK is added to the build), or a
   photo of the thumb taken with the camera. In a phone's browser, thumbprints default to photo/upload.
 
