@@ -1341,7 +1341,8 @@ test('signer app: employee CNIC + staff access code, lists, audit, lockout, sess
   const agreement = await upload(emp.id);
   const rid = agreement.recipients[0].id;
   r = await api(`/api/documents/${agreement.document.id}/setup`, { method: 'PUT', body: {
-    title: 'Agreement', signingOrder: false, recipients: [{ key: rid, name: 'Bilal Ahmed' }], fields: [field(rid)],
+    title: 'Agreement', signingOrder: false, recipients: [{ key: rid, name: 'Bilal Ahmed' }],
+    fields: [field(rid), ...['EMPLOYEE_CODE', 'CNIC', 'FATHER_NAME', 'EMAIL', 'FINGERPRINT'].map((type) => ({ ...field(rid), type, fontSize: 9 }))],
   } });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal((await api(`/api/documents/${agreement.document.id}/send`, { method: 'POST', body: {} })).status, 200);
@@ -1367,13 +1368,32 @@ test('signer app: employee CNIC + staff access code, lists, audit, lockout, sess
 
   // Signing through the app records who unlocked it in the audit trail.
   const signToken = byTitle.Agreement.signPath.slice(3);
+  // Employee fields come from the employee record (no father name on file: the signer types it).
   r = await api(`/api/sign/${signToken}`, { auth: false });
-  const fid = r.body.fields[0].id;
+  assert.deepEqual(r.body.employeeValues, { EMPLOYEE_CODE: `APP-${stamp}`, CNIC: emp.cnic, EMAIL: email });
+  const ft = Object.fromEntries(r.body.fields.map((x) => [x.type, x.id]));
+  const values = {
+    [ft.SIGNATURE]: { image: pngDataUrl(16) },
+    [ft.FINGERPRINT]: { image: pngDataUrl(12), meta: { method: 'upload' } },
+    [ft.CNIC]: { text: '11111-1111111-1' },          // ignored: the employee's CNIC is used
+    [ft.EMPLOYEE_CODE]: { text: 'HACKED' },
+  };
+  r = await api(`/api/sign/${signToken}/submit`, { method: 'POST', auth: false, body: { consent: true, values, saveDetails: 'none' } });
+  assert.equal(r.status, 400);                       // father name is required and not on file
+  values[ft.FATHER_NAME] = { text: 'Ahmed Khan' };
   r = await api(`/api/sign/${signToken}/submit`, {
     method: 'POST', auth: false, headers: { 'x-signer-app': token },
-    body: { consent: true, values: { [fid]: { image: pngDataUrl(16) } }, saveDetails: 'none' },
+    body: { consent: true, values, saveDetails: 'none' },
   });
   assert.equal(r.status, 200, JSON.stringify(r.body));
+  cookie = manager.cookie;
+  const stamped = Object.fromEntries((await api(`/api/documents/${agreement.document.id}`)).body.fields.map((x) => [x.type, x]));
+  assert.equal(stamped.CNIC.value, emp.cnic);
+  assert.equal(stamped.EMPLOYEE_CODE.value, `APP-${stamp}`);
+  assert.equal(stamped.FATHER_NAME.value, 'Ahmed Khan');
+  assert.equal(stamped.EMAIL.value, email);
+  assert.equal(stamped.FINGERPRINT.hasImage, true);
+  assert.equal(stamped.CNIC.fontSize, 9);
   cookie = manager.cookie;
   r = await api(`/api/documents/${agreement.document.id}/audit`);
   const signedEvent = r.body.events.find((e) => e.action === 'Document signed');

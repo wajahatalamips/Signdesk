@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { query, tx } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
+import { FIELD_TYPES, TEXT_FIELD_TYPES } from '../services/fieldTypes.js';
 import {
   can, documentAccess, documentCapabilities, DOC_LEVEL_NAME, DOCUMENT_LEVEL_SQL, documentLevelParams,
 } from '../services/permissions.js';
@@ -181,7 +182,7 @@ documentsRouter.get('/:id', async (req, res) => {
   res.json(await fullDocument(await accessDocument(req, { logAs: 'Viewed document (organisation access)' }), req.user));
 });
 
-export const FIELD_TYPES = ['SIGNATURE', 'INITIALS', 'THUMBPRINT', 'DATE', 'NAME', 'TEXT', 'CHECKBOX'];
+export { FIELD_TYPES };
 const frac = z.number().min(0).max(1);
 const setupSchema = z.object({
   title: z.string().trim().min(1).max(200),
@@ -296,7 +297,7 @@ documentsRouter.put('/:id/setup', async (req, res) => {
         `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [doc.id, idByKey.get(f.recipientKey), f.type, f.page, f.x, f.y, f.width, f.height,
-          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, ['NAME', 'DATE', 'TEXT'].includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)],
+          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)],
       );
     }
     await c.query(`UPDATE documents SET title = $2, signing_order = $3,

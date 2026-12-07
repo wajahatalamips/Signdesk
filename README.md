@@ -87,6 +87,18 @@ The scanner integrations were tested against simulated service responses that fo
 
 The captured thumbprint is stored as an image, stamped into the PDF and shown on the certificate with the device name and quality score. It records *that* a thumbprint was given. It is **not** biometric matching or identity verification.
 
+## Employee detail and fingerprint fields
+
+Besides Signature, Initials, Thumbprint, Full name, Date, Text and Checkbox, the field editor has:
+
+- **Fingerprint:** captured like a thumbprint (USB scanner, the tablet's scanner in the signer app, or a photo/upload)
+  and stamped on the PDF as an image. Fingerprints, like thumbprints, are never saved for reuse.
+- **Employee details:** Employee ID, Employee code, Employee name, Father name, CNIC and Email. When the signer is an
+  employee (the agreement was uploaded for them, or their signer email matches an employee's), these fill in from the
+  Employees register and the signer can't change them; the server stamps the register's values whatever the browser
+  sends. For a signer who isn't an employee, or a value missing from the register, the signer types it (CNIC must be
+  13 digits, email must be valid).
+
 ## Contacts
 
 Each user has a private contact book (**Contacts** in the menu): name, email, phone, company, job title.
