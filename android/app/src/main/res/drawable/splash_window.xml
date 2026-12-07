@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shown by Android the moment the app starts, before any code runs, so there is no blank white screen. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@android:color/white" />
+    <item android:drawable="@drawable/logo" android:width="96dp" android:height="96dp" android:gravity="center" />
+</layer-list>
