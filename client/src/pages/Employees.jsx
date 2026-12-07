@@ -20,6 +20,7 @@ export default function Employees() {
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(null);     // employee, or {} for new
   const [removing, setRemoving] = useState(null);
+  const [codeFor, setCodeFor] = useState(null);
   const [uploadingFor, setUploadingFor] = useState(null);
   const fileRef = useRef(null);
   const target = useRef(null);
@@ -84,7 +85,7 @@ export default function Employees() {
           <table className="table employees">
             <thead>
               <tr>
-                <th>ID</th><th>Employee code</th><th>Full name</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Signed documents</th>
+                <th>ID</th><th>Employee code</th><th>Full name</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>App access</th><th>Signed documents</th>
                 {(manage || canUpload) && <th>Actions</th>}
               </tr>
             </thead>
@@ -100,6 +101,11 @@ export default function Employees() {
                     <td>{e.fatherName || <span className="muted">—</span>}</td>
                     <td className="nowrap">{e.cnic}</td>
                     <td className="small">{e.email ? <a href={`mailto:${e.email}`}>{e.email}</a> : <span className="muted">—</span>}</td>
+                    <td className="small">
+                      {e.appAccess.locked ? <span className="badge status-declined">Locked</span>
+                        : e.appAccess.hasCode ? <span className="badge status-completed">Code set</span>
+                        : <span className="muted">No code</span>}
+                    </td>
                     <td>
                       {signed.length ? (
                         <ul className="doc-links">
@@ -129,6 +135,7 @@ export default function Employees() {
                             {uploadingFor === e.id ? 'Uploading…' : 'Upload agreement'}
                           </button>
                         )}
+                        {manage && <button type="button" className="btn small ghost" onClick={() => setCodeFor(e)}>{e.appAccess.hasCode ? 'Access code' : 'Set access code'}</button>}
                         {manage && <button type="button" className="btn small ghost" onClick={() => setEditing(e)}>Edit</button>}
                         {manage && <button type="button" className="btn small ghost danger" onClick={() => setRemoving(e)}>Delete</button>}
                       </td>
@@ -141,6 +148,7 @@ export default function Employees() {
           {employees.length === 0 && <div className="empty">{q ? 'No employees match.' : 'No employees yet.'}</div>}
         </div>
       )}
+      {codeFor && <AccessCodeModal employee={codeFor} onClose={() => setCodeFor(null)} onSaved={() => { setCodeFor(null); load(); }} />}
       {editing && <EmployeeForm employee={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load(); }} />}
       {removing && (
         <Modal title={`Delete ${removing.fullName}?`} onClose={() => setRemoving(null)} footer={(
@@ -167,6 +175,7 @@ function EmployeeForm({ employee, onClose, onSaved }) {
     fatherName: employee.fatherName || '',
     cnic: employee.cnic || '',
     email: employee.email || '',
+    ...(employee.id ? {} : { accessCode: '' }),
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -194,11 +203,57 @@ function EmployeeForm({ employee, onClose, onSaved }) {
         <label className="field-label">Father name<input className="input" value={v.fatherName} onChange={set('fatherName')} maxLength={120} /></label>
         <label className="field-label">CNIC no.<input className="input" value={v.cnic} onChange={set('cnic')} required placeholder="12345-1234567-1" inputMode="numeric" pattern="\d{5}-\d{7}-\d" title="13 digits: 12345-1234567-1" /></label>
         <label className="field-label">Email (optional)<input className="input" type="email" value={v.email} onChange={set('email')} maxLength={254} /></label>
+        {isNew && (
+          <label className="field-label">Access code for the signer app (optional)
+            <input className="input" value={v.accessCode} onChange={set('accessCode')} minLength={4} maxLength={32} autoComplete="off" placeholder="At least 4 characters" />
+          </label>
+        )}
         <p className="muted small">If given, it's used as the signer's email on this employee's agreements.</p>
         {error && <div className="alert error">{error}</div>}
         <div className="modal-foot flush">
           <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
           <button className="btn primary" disabled={busy}>{busy ? 'Saving…' : isNew ? 'Add employee' : 'Save'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Set, change or remove the code the employee enters with their CNIC in the signer app. */
+function AccessCodeModal({ employee, onClose, onSaved }) {
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const save = async (accessCode) => {
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/employees/${employee.id}/access-code`, { method: 'PUT', body: { accessCode } });
+      onSaved();
+    } catch (err) {
+      setError(err.body?.details?.[0]?.message || err.message);
+      setBusy(false);
+    }
+  };
+  const { hasCode, locked, setAt } = employee.appAccess;
+  return (
+    <Modal title={`Signer app access for ${employee.fullName}`} onClose={onClose}>
+      <form className="form" onSubmit={(e) => { e.preventDefault(); save(code); }}>
+        <p className="muted small">
+          {employee.fullName} signs in to the signer app with CNIC <b>{employee.cnic}</b> and this code.
+          {hasCode && setAt && <> A code was set on {new Date(setAt).toLocaleDateString()}.</>}
+          {locked && <> <b>The app is locked</b> after too many wrong codes; setting a new code unlocks it.</>}
+        </p>
+        <label className="field-label">{hasCode ? 'New access code' : 'Access code'}
+          <input className="input" value={code} onChange={(e) => setCode(e.target.value)} minLength={4} maxLength={32} required autoFocus autoComplete="off" placeholder="At least 4 characters" />
+        </label>
+        <p className="muted small">Give it to them in person. Changing it signs them out of the app on every device.</p>
+        {error && <div className="alert error">{error}</div>}
+        <div className="modal-foot flush">
+          {hasCode && <button type="button" className="btn ghost danger" disabled={busy} onClick={() => save('')}>Remove app access</button>}
+          <div className="spacer" />
+          <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
+          <button className="btn primary" disabled={busy || code.trim().length < 4}>Save code</button>
         </div>
       </form>
     </Modal>

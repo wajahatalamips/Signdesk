@@ -1270,3 +1270,97 @@ test('document types: built-ins, add missing ones, templates pass them on, chang
   r = await api(`/api/documents/${docId}`);
   assert.equal(r.body.document.typeId, null);
 });
+
+test('signer app: CNIC + access code, pending and signed lists, lockout, code changes end sessions', async () => {
+  const stamp = Date.now();
+  cookie = '';
+  let r = await api('/api/auth/register', { method: 'POST', body: { name: 'Appmanager', email: `appmanager+${stamp}@example.com`, password: 'password123' } });
+  await setRole(r.body.user.id, 'MANAGER');
+  const managerCookie = cookie;
+
+  const digits = String(stamp).slice(-13).padStart(13, '4');
+  const email = `worker+${stamp}@example.com`;
+  r = await api('/api/employees', { method: 'POST', body: { employeeCode: `APP-${stamp}`, fullName: 'Bilal Ahmed', cnic: digits, email, accessCode: '4321' } });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const emp = r.body.employee;
+  assert.equal(emp.appAccess.hasCode, true);
+
+  const app = (path, opts = {}, token) => api(`/api/signer-app${path}`, { ...opts, auth: false, headers: token ? { authorization: `Bearer ${token}` } : {} });
+  assert.equal((await app('/check', { method: 'POST', body: { cnic: '123' } })).status, 400);
+  assert.equal((await app('/check', { method: 'POST', body: { cnic: emp.cnic } })).status, 200);
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: 'wrong' } })).status, 401);
+  assert.equal((await app('/documents')).status, 401);
+  r = await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '4321' } });   // CNIC without dashes works too
+  assert.equal(r.status, 200);
+  let token = r.body.token;
+  assert.equal(r.body.employee.fullName, 'Bilal Ahmed');
+  r = await app('/documents', {}, token);
+  assert.deepEqual([r.body.pending.length, r.body.signed.length], [0, 0]);
+
+  // An agreement uploaded for the employee (linked directly) and another document sent to their email.
+  cookie = managerCookie;
+  const src = await PDFDocument.create();
+  src.addPage();
+  const pdf = await src.save();
+  const upload = async (employeeId) => {
+    const fd = new FormData();
+    fd.append('file', new Blob([pdf], { type: 'application/pdf' }), 'Doc.pdf');
+    if (employeeId) fd.append('employeeId', employeeId);
+    return (await api('/api/documents', { method: 'POST', body: fd })).body;
+  };
+  const field = (key) => ({ recipientKey: key, type: 'SIGNATURE', page: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.05 });
+  const agreement = await upload(emp.id);
+  const rid = agreement.recipients[0].id;
+  r = await api(`/api/documents/${agreement.document.id}/setup`, { method: 'PUT', body: {
+    title: 'Agreement', signingOrder: false, recipients: [{ key: rid, name: 'Bilal Ahmed' }], fields: [field(rid)],
+  } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await api(`/api/documents/${agreement.document.id}/send`, { method: 'POST', body: {} })).status, 200);
+
+  const other = await upload(null);
+  r = await api(`/api/documents/${other.document.id}/setup`, { method: 'PUT', body: {
+    title: 'Policy', signingOrder: true,
+    recipients: [{ key: 'a', name: 'HR Officer' }, { key: 'b', name: 'Bilal', email: email.toUpperCase() }],
+    fields: [field('a'), field('b')],
+  } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await api(`/api/documents/${other.document.id}/send`, { method: 'POST', body: {} })).status, 200);
+  const draft = await upload(emp.id);          // drafts never show up
+
+  r = await app('/documents', {}, token);
+  assert.equal(r.status, 200);
+  const byTitle = Object.fromEntries(r.body.pending.map((d) => [d.title, d]));
+  assert.deepEqual(Object.keys(byTitle).sort(), ['Agreement', 'Policy']);
+  assert.match(byTitle.Agreement.signPath, /^\/s\/.+/);
+  assert.equal(byTitle.Policy.signPath, null);                 // signing order: HR Officer first
+  assert.equal(byTitle.Policy.waitingFor, 'HR Officer');
+  assert.ok(!r.body.pending.some((d) => d.title === draft.document.title));
+
+  // Once signed it moves to the signed list.
+  await pool.query(`UPDATE recipients SET status = 'SIGNED', signed_at = now() WHERE id = $1`, [rid]);
+  r = await app('/documents', {}, token);
+  assert.deepEqual(r.body.pending.map((d) => d.title), ['Policy']);
+  assert.deepEqual(r.body.signed.map((d) => d.title), ['Agreement']);
+
+  // Five wrong codes lock the app for this employee, even with the right code.
+  for (let i = 0; i < 5; i++) assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: 'nope' } })).status, 401);
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '4321' } })).status, 429);
+  cookie = managerCookie;
+  assert.equal((await api(`/api/employees?q=${digits.slice(0, 5)}`)).body.employees.find((e) => e.id === emp.id).appAccess.locked, true);
+
+  // A new code unlocks and signs out existing sessions; removing it ends app access.
+  r = await api(`/api/employees/${emp.id}/access-code`, { method: 'PUT', body: { accessCode: '12' } });
+  assert.equal(r.status, 400);
+  r = await api(`/api/employees/${emp.id}/access-code`, { method: 'PUT', body: { accessCode: '9999' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.employee.appAccess.locked, false);
+  assert.equal((await app('/documents', {}, token)).status, 401);
+  r = await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '9999' } });
+  assert.equal(r.status, 200);
+  token = r.body.token;
+  assert.equal((await app('/logout', { method: 'POST' }, token)).status, 200);
+  assert.equal((await app('/documents', {}, token)).status, 401);
+  cookie = managerCookie;
+  assert.equal((await api(`/api/employees/${emp.id}/access-code`, { method: 'PUT', body: { accessCode: '' } })).status, 200);
+  assert.equal((await app('/login', { method: 'POST', body: { cnic: digits, accessCode: '9999' } })).status, 401);
+});

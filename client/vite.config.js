@@ -46,6 +46,7 @@ export default defineConfig({
   plugins: [react(), pdfjsAssets()],
   server: {
     port: 5173,
+    host: true,   // reachable from phones/tablets on the same network (signer app testing)
     proxy: { '/api': 'http://localhost:4000' },
   },
   build: { chunkSizeWarningLimit: 1500 },

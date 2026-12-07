@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+}
+
+// ZKTeco fingerprint support is compiled in only when the ZKTeco Android SDK files are in app/libs
+// (they come from ZKTeco and are not in this repository). Without them the app still works:
+// signers can photograph or upload their thumbprint instead.
+def zkLibs = fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
+def hasZkSdk = !zkLibs.isEmpty()
+
+android {
+    namespace 'com.signdesk.signer'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.signdesk.signer'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+        // Server the app opens on first start. Can be changed in the app (Server settings).
+        buildConfigField 'String', 'DEFAULT_SERVER', "\"${project.findProperty('signdeskServer') ?: ''}\""
+        buildConfigField 'boolean', 'HAS_ZK_SDK', "${hasZkSdk}"
+    }
+
+    buildFeatures { buildConfig true }
+
+    sourceSets {
+        main {
+            if (hasZkSdk) java.srcDirs += 'src/zkteco/java'
+            jniLibs.srcDirs = ['libs/jniLibs']
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // Signed with the debug key unless you configure your own (see android/README.md).
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    if (hasZkSdk) implementation zkLibs
+}

@@ -533,3 +533,34 @@ img, canvas { max-width: 100%; }
   .fh-sw { left: -9px; bottom: -9px; }
   .fh-w { left: -9px; top: calc(50% - 8px); }
 }
+
+/* Signer app (/app, shown by the Android app) */
+.sa { min-height: 100dvh; display: flex; flex-direction: column; background: linear-gradient(170deg, #eef2ff 0%, var(--bg) 45%); }
+.sa-head { display: flex; align-items: center; gap: .75rem; padding: .75rem 1rem; padding-top: calc(.75rem + env(safe-area-inset-top)); background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; }
+.sa-main { width: 100%; max-width: 640px; margin: 0 auto; padding: 1.25rem 1rem calc(2rem + env(safe-area-inset-bottom)); }
+.sa-card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); padding: 1.5rem 1.25rem; margin-top: 1.5rem; }
+.sa-card h1 { font-size: 1.45rem; }
+.sa-step { font-size: .78rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--primary); margin-bottom: .35rem; }
+.sa-big { font-size: 1.35rem !important; padding: .8rem .9rem; letter-spacing: .04em; margin: .5rem 0 .75rem; }
+.sa-btn { padding: .85rem 1rem; font-size: 1.05rem; margin-bottom: .4rem; }
+.sa-hello { margin: .25rem 0 1rem; }
+.sa-hello h1 { font-size: 1.5rem; }
+.sa-hello p { margin: 0; }
+.sa-tabs { display: flex; width: 100%; margin-bottom: .9rem; }
+.sa-tabs button { flex: 1; padding: .6rem .5rem; font-size: .95rem; }
+.sa-tabs .sa-refresh { flex: 0 0 auto; padding: .6rem .9rem; font-size: 1.1rem; }
+.sa-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .6rem; }
+.sa-doc { width: 100%; display: flex; align-items: center; gap: .75rem; text-align: left; font: inherit; color: var(--text);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: .95rem 1rem; box-shadow: 0 1px 2px rgba(15,23,42,.05); }
+button.sa-doc { cursor: pointer; }
+button.sa-doc:active:not(:disabled) { background: #f8faff; border-color: var(--primary); }
+button.sa-doc:disabled { opacity: .7; cursor: default; }
+.sa-doc-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .2rem; }
+.sa-doc-main b { font-size: 1.02rem; overflow-wrap: anywhere; }
+.sa-go { flex: none; background: var(--primary); color: #fff; font-weight: 600; border-radius: 999px; padding: .45rem .9rem; font-size: .9rem; }
+.sa-foot { text-align: center; margin-top: 1.5rem; }
+.sa-back { margin-top: 1rem; }
+.touch-only { display: none; }
+@media (pointer: coarse) { .touch-only { display: inline-flex; } }
+/* Small square thumbprint boxes: let the label wrap instead of being cut off */
+.sign-field.type-thumbprint .sign-field-cta { white-space: normal; text-align: center; line-height: 1.1; padding: 0 2px; font-size: clamp(8px, calc(var(--fh) * .2), 13px); overflow-wrap: anywhere; }

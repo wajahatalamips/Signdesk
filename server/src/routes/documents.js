@@ -166,7 +166,7 @@ documentsRouter.post('/', requirePermission('documents.create'), upload.single('
       [req.user.id, title, pageCount, rel, hash, teamFor(req.user, req.body.teamId), employee?.id ?? null, typeId ?? null],
     );
     if (employee) {
-      await c.query('INSERT INTO recipients (document_id, name, email, sort_order) VALUES ($1,$2,$3,1)', [rows[0].id, employee.full_name, employee.email]);
+      await c.query('INSERT INTO recipients (document_id, name, email, sort_order, employee_id) VALUES ($1,$2,$3,1,$4)', [rows[0].id, employee.full_name, employee.email, employee.id]);
     }
     await logEvent({
       documentId: rows[0].id, actor: ownerActor(req.user), action: 'Document uploaded', req,

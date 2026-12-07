@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
+import { openedFromApp } from '../lib/signerApp.js';
 import { api, downloadFile, fetchArrayBuffer } from '../api.js';
 import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
@@ -245,7 +246,9 @@ export default function SignPage() {
   return (
     <div className="sign-page">
       <header className="sign-head">
-        <div className="brand"><span className="brand-mark" />{appName}</div>
+        {openedFromApp()
+          ? <Link to="/app" className="btn ghost small" aria-label="Back to my documents">‹ Back</Link>
+          : <div className="brand"><span className="brand-mark" />{appName}</div>}
         <div className="sign-title">
           <b>{info.document.title}</b>
           <span className="muted small">Signing as {info.recipient.name}</span>
@@ -434,6 +437,7 @@ function SimpleCard({ appName, title, body, children }) {
         <h1>{title}</h1>
         {body && <p className="muted">{body}</p>}
         {children}
+        {openedFromApp() && <Link className="btn primary block sa-back" to="/app">Back to my documents</Link>}
       </div>
     </div>
   );

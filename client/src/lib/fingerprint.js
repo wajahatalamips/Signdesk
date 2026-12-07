@@ -129,6 +129,33 @@ export const DRIVERS = {
     },
   },
 
+  // A USB scanner on the Android tablet/phone running the SignDesk signer app (ZKTeco via OTG).
+  // The app injects window.SignDeskNative; capture is asynchronous, so the app answers by calling
+  // window.__signdeskNativeResult(requestId, json) with { ok, image (base64 PNG), quality, device, error }.
+  android: {
+    id: 'android',
+    name: 'Scanner on this device',
+    url: 'the SignDesk app',
+    async capture({ timeoutSec = 20 } = {}) {
+      const bridge = window.SignDeskNative;
+      if (!bridge?.captureFingerprint) throw new Error('Open this page in the SignDesk app to use the scanner.');
+      const id = `fp${Date.now()}${Math.random().toString(36).slice(2, 7)}`;
+      const r = await new Promise((resolve, reject) => {
+        const pending = (window.__signdeskNativePending ||= {});
+        const timer = setTimeout(() => { delete pending[id]; reject(new Error('The scanner did not respond in time. Place your thumb on the scanner and try again.')); }, (timeoutSec + 10) * 1000);
+        pending[id] = (json) => { clearTimeout(timer); delete pending[id]; try { resolve(JSON.parse(json)); } catch { reject(new Error('Unexpected answer from the scanner')); } };
+        window.__signdeskNativeResult ||= (rid, json) => window.__signdeskNativePending?.[rid]?.(json);
+        bridge.captureFingerprint(id, timeoutSec);
+      });
+      if (!r.ok || !r.image) throw new Error(r.error || 'No thumbprint was captured. Try again.');
+      return {
+        image: await toPngDataUrl(`data:image/png;base64,${r.image}`),
+        quality: r.quality != null ? Number(r.quality) : undefined,
+        device: r.device || 'Fingerprint scanner',
+      };
+    },
+  },
+
   // Fallback with no scanner: the signer uploads a photo or scan of their thumbprint.
   upload: {
     id: 'upload',
@@ -137,6 +164,13 @@ export const DRIVERS = {
   },
 };
 
-const enabled = (env.VITE_FP_DRIVERS || 'secugen,mantra,upload').split(',').map((s) => s.trim()).filter((d) => DRIVERS[d]);
+// Inside the SignDesk Android app the device's own scanner comes first (plus upload/camera as a fallback).
+const inApp = typeof window !== 'undefined' && !!window.SignDeskNative?.captureFingerprint;
+const enabled = (inApp ? 'android,upload' : (env.VITE_FP_DRIVERS || 'secugen,mantra,upload'))
+  .split(',').map((s) => s.trim()).filter((d) => DRIVERS[d] && (d !== 'android' || inApp));
 export const ENABLED_DRIVERS = enabled.length ? enabled : ['upload'];
-export const DEFAULT_DRIVER = ENABLED_DRIVERS.includes(env.VITE_FP_DEFAULT) ? env.VITE_FP_DEFAULT : ENABLED_DRIVERS[0];
+// Phones/tablets in a normal browser can't reach PC scanner services: start with photo/upload there.
+const touchOnly = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches && !window.matchMedia?.('(pointer: fine)').matches;
+export const DEFAULT_DRIVER = inApp ? 'android'
+  : touchOnly && ENABLED_DRIVERS.includes('upload') ? 'upload'
+  : ENABLED_DRIVERS.includes(env.VITE_FP_DEFAULT) ? env.VITE_FP_DEFAULT : ENABLED_DRIVERS[0];
