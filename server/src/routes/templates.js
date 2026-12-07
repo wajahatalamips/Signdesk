@@ -14,7 +14,7 @@ import { logEvent } from '../services/audit.js';
 import { inspectPdf } from '../services/pdf.js';
 import { saveFile, readFile, deleteFile, sha256 } from '../services/storage.js';
 import { loadDocument, loadRecipients, loadFields, signingLink } from '../services/documents.js';
-import { TEXT_FIELD_TYPES } from '../services/fieldTypes.js';
+import { TEXT_FIELD_TYPES, PRINT_FIELD_TYPES } from '../services/fieldTypes.js';
 import { pdfUpload, resolveContact, FIELD_TYPES, teamFor, shareSchema, validateShares, accessList } from './documents.js';
 
 /*
@@ -84,7 +84,7 @@ async function fullTemplate(t, viewer) {
     fields: fields.map((f) => ({
       id: f.id, roleId: f.role_id, type: f.type, page: f.page,
       x: f.x, y: f.y, width: f.width, height: f.height, required: f.required, label: f.label, fontSize: f.font_size,
-      defaultValue: f.default_value, locked: f.locked,
+      defaultValue: f.default_value, locked: f.locked, capturePolicy: f.capture_policy,
     })),
   };
 }
@@ -169,9 +169,9 @@ templatesRouter.post('/from-document/:docId', requirePermission('templates.creat
     }
     for (const f of fields) {
       await c.query(
-        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-        [rows[0].id, roleByRecipient.get(f.recipient_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked],
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        [rows[0].id, roleByRecipient.get(f.recipient_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked, f.capture_policy],
       );
     }
     return rows[0];
@@ -222,6 +222,7 @@ const setupSchema = z.object({
     fontSize: z.number().min(4).max(72).optional().nullable(),   // points; null = automatic
     defaultValue: z.string().max(500).optional().nullable(),     // pre-filled by the sender (NAME, TEXT)
     locked: z.boolean().optional(),                              // signer cannot change defaultValue
+    capturePolicy: z.enum(['scanner']).optional().nullable(),    // thumbprint/fingerprint: live scanner only
   })).max(500),
 });
 
@@ -268,10 +269,11 @@ templatesRouter.put('/:id/setup', async (req, res) => {
     }
     for (const f of body.fields) {
       await c.query(
-        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
         [t.id, idByKey.get(f.roleKey), f.type, f.page, f.x, f.y, f.width, f.height,
-          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f)]);
+          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f),
+          PRINT_FIELD_TYPES.includes(f.type) ? f.capturePolicy ?? null : null]);
     }
     await c.query(
       `UPDATE templates SET title = $2, description = $3, signing_order = $4, shared = $5,
@@ -306,9 +308,9 @@ templatesRouter.post('/:id/duplicate', async (req, res) => {
     }
     for (const f of await loadTemplateFields(src.id, c)) {
       await c.query(
-        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-        [rows[0].id, roleMap.get(f.role_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked]);
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        [rows[0].id, roleMap.get(f.role_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked, f.capture_policy]);
     }
     return rows[0];
   }).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
@@ -379,9 +381,9 @@ async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title
   }
   for (const f of fields) {
     await c.query(
-      `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-      [doc.id, recipientByRole.get(f.role_id).id, f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked]);
+      `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      [doc.id, recipientByRole.get(f.role_id).id, f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked, f.capture_policy]);
   }
   if (send) {
     await c.query(`UPDATE documents SET status = 'SENT', sent_at = now(), updated_at = now() WHERE id = $1`, [doc.id]);

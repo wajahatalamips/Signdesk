@@ -237,6 +237,16 @@ textarea.input { resize: vertical; }
 .fp-preview.scanning::after { content: ''; position: absolute; left: 0; right: 0; height: 3px; background: var(--primary); box-shadow: 0 0 12px var(--primary); animation: scan 1.4s ease-in-out infinite alternate; }
 @keyframes scan { from { top: 8%; } to { top: 90%; } }
 .fp-info { flex: 1; }
+.conn-status { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; font-size: .9rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: 8px; background: #f8fafc; margin-bottom: .6rem; }
+.conn-status > span:nth-child(2) { flex: 1 1 12rem; min-width: 0; }
+.dot { width: .65rem; height: .65rem; border-radius: 50%; flex: none; background: #94a3b8; }
+.dot.ok { background: #16a34a; box-shadow: 0 0 0 3px #dcfce7; }
+.dot.warn { background: #d97706; box-shadow: 0 0 0 3px #fef3c7; }
+.consent-check { display: flex; gap: .55rem; align-items: flex-start; font-size: .88rem; line-height: 1.4; margin: .2rem 0 .6rem; cursor: pointer; }
+.consent-check input { margin-top: .2rem; flex: none; }
+.fp-progress { height: 6px; border-radius: 999px; background: #e2e8f0; overflow: hidden; margin: .4rem 0 .2rem; }
+.fp-progress span { display: block; height: 100%; background: var(--primary); transition: width 1s linear; }
+.link-btn { background: none; border: 0; padding: 0; color: var(--primary); text-decoration: underline; cursor: pointer; font: inherit; }
 
 /* Signing page */
 .sign-page { min-height: 100vh; display: flex; flex-direction: column; }

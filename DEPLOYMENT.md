@@ -39,6 +39,7 @@ All settings are environment variables, read from one file. The filled-in file i
 |---|---|---|
 | Database password | `DATABASE_URL` | `postgres://signdesk:PASSWORD@host:5432/signdesk`. URL-encode special characters (`@` → `%40`, `:` → `%3A`, `/` → `%2F`, `#` → `%23`). |
 | Session signing key | `JWT_SECRET` | 64+ random characters (`openssl rand -hex 48`). Changing it signs everyone out and invalidates every signer-app access code. |
+| Fingerprint capture key | `BIOMETRIC_KEY` | 64 hex characters (`openssl rand -hex 32`). Encrypts connector keys and in-progress fingerprint images. If empty, it is derived from `JWT_SECRET`. Changing it (or `JWT_SECRET` while it is empty) means every fingerprint connector must be paired again. |
 | First admin password | `SUPER_ADMIN_PASSWORD` | Used only to create the admin on first start. Remove it after the first sign-in. |
 | PDF seal certificate | `SIGNING_CERT_P12` + `SIGNING_CERT_PASSPHRASE` | Optional. Without it, a self-signed key is generated in `STORAGE_DIR/keys/`. |
 | Mail password | `SMTP_PASS` | Optional, for password-reset emails. |
@@ -120,6 +121,7 @@ Firewall: open 443 (and 80, for the redirect) to users. Keep **4000 closed**: on
 
 - `https://sign.company.local/api/health` returns `{"ok":true,...}`; it also confirms the database connection.
 - Sign in as `SUPER_ADMIN_EMAIL`, change the password under **My account**, then delete `SUPER_ADMIN_PASSWORD` from the env file and restart.
+- Migrations and the admin account are applied automatically on every start. To apply them without starting the server (e.g. before an upgrade), run `npm run db:migrate` in `server` with the same environment (Linux: `sudo -u signdesk bash -c 'set -a; . /etc/signdesk/signdesk.env; cd /opt/signdesk/server && npm run db:migrate'`).
 - Open a PDF and sign it end to end.
 
 ## Signer app (Android)
@@ -135,6 +137,45 @@ The app is a thin shell around the web pages, so it needs the same https address
 **Certificate warning:** Android apps do not trust certificates issued by a company CA that was installed on the phone by hand. With such a certificate the app shows "can't reach the server". Either:
 - Use a certificate from a public CA for the SignDesk address (e.g. a company wildcard certificate), which works on every device with no setup; or
 - Have the developer build the company CA certificate into the app before you distribute it.
+
+## Live fingerprint capture (ZK9500)
+
+Optional. Signers can capture a fingerprint or thumbprint live on a ZKTeco ZK9500 attached to a Windows PC, through
+the **SignDesk Connector**, or to an Android tablet running the **SignDesk Signer** app. Design and API: [docs/fingerprint-capture.md](docs/fingerprint-capture.md). Installation
+on signing PCs: [connector/README.md](connector/README.md).
+
+**On the server**
+1. Set `BIOMETRIC_KEY` in the env file (see the table above), and optionally `BIOMETRIC_CAPTURE_SECONDS`,
+   `BIOMETRIC_SESSION_MINUTES` and `BIOMETRIC_RETENTION_DAYS` (defaults: 90 s, 20 min, 365 days). Restart. The
+   database changes (migration 018) apply on start.
+2. `APP_URL` must be the address people use in the browser (e.g. `https://sign.company.local`). It goes into each
+   pairing code: the connector sends captures there, and accepts requests only from pages at that address.
+3. The signing PCs must reach the server's https address. No inbound ports are needed on the PCs: the connector only
+   listens on `127.0.0.1`.
+
+**On each signing PC**
+1. Install the ZK9500 driver and the 64-bit ZKFinger SDK from ZKTeco (admin rights, once).
+2. Install `SignDeskConnector-<version>-x64.msi` (per user, no admin rights). Build it with
+   `connector\installer\build.ps1` on a machine with the .NET 8 SDK.
+3. **Admin → Connectors → Register connector**, then paste the pairing code into the connector.
+4. Run `SignDeskScannerCheck.exe` once on the first PC (see the connector README). It is the real-device check;
+   the SDK integration hasn't been validated on hardware yet.
+
+**On each Android tablet** (SignDesk Signer app, ZK9500 on a USB-OTG cable)
+1. Build the app with ZKTeco's Android SDK files in `android/app/libs` (see [android/README.md](android/README.md)).
+2. **Admin → Connectors → Register connector** (open SignDesk in the tablet's browser to copy the code on the tablet),
+   then in the app **Settings → Fingerprint scanner**, paste the code and tap **Pair**.
+3. Plug in the scanner and allow SignDesk to use it when Android asks.
+
+**Browsers:** Chrome and Edge may ask the signer to allow the site to "access devices on your local network". It must
+be allowed. Firefox works too. The connector is http on `127.0.0.1`, which browsers allow from an https page.
+
+**Retention:** captured images are encrypted while a signing is in progress and deleted when used, cancelled or expired.
+Only the copy stamped on the document is kept, with the document. Capture records (no images) are deleted after
+`BIOMETRIC_RETENTION_DAYS`.
+
+**Rolling back** the database part: `cd server && npm run db:rollback -- 018_biometric_capture` (back up first). Live
+captures already stamped on documents remain.
 
 ## Backups
 

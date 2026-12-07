@@ -5,7 +5,7 @@ import { api } from './api.js';
 const AuthContext = createContext(null);
 
 // Permissions that open the Admin page (same list as the server).
-export const ADMIN_PAGE_PERMISSIONS = ['users.manage', 'teams.manage', 'roles.manage', 'activity.view_all', 'documents.view_all', 'document_types.manage'];
+export const ADMIN_PAGE_PERMISSIONS = ['users.manage', 'teams.manage', 'roles.manage', 'activity.view_all', 'documents.view_all', 'document_types.manage', 'connectors.manage'];
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(undefined); // undefined = loading, null = signed out

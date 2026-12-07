@@ -6,7 +6,7 @@ import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
 import ShareModal from '../components/ShareModal.jsx';
 import { TypeSelect } from '../components/DocumentTypes.jsx';
-import { FIELD_TYPES, RECIPIENT_COLORS, hexToRgba, isTextField, canPrefill, autoFontSize, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../fields.js';
+import { FIELD_TYPES, RECIPIENT_COLORS, hexToRgba, isTextField, isPrintField, canPrefill, autoFontSize, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../fields.js';
 
 const FIELD_DRAG_TYPE = 'application/x-signdesk-field';
 
@@ -250,6 +250,7 @@ export default function DocumentEditor({ mode = 'document' }) {
             fontSize: isTextField(f.type) ? f.fontSize ?? null : null,
             defaultValue: canPrefill(f.type) ? f.defaultValue || null : null,
             locked: canPrefill(f.type) && !!f.locked && !!f.defaultValue?.trim(),
+            capturePolicy: isPrintField(f.type) ? f.capturePolicy ?? null : null,
           })),
         } });
         applyServer(d);
@@ -271,6 +272,7 @@ export default function DocumentEditor({ mode = 'document' }) {
             fontSize: isTextField(f.type) ? f.fontSize ?? null : null,
             defaultValue: canPrefill(f.type) ? f.defaultValue || null : null,
             locked: canPrefill(f.type) && !!f.locked && !!f.defaultValue?.trim(),
+            capturePolicy: isPrintField(f.type) ? f.capturePolicy ?? null : null,
         })),
       };
       const d = await api(`/documents/${id}/setup`, { method: 'PUT', body });
@@ -827,6 +829,7 @@ function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplica
     fontSize: isTextField(type) ? f.fontSize ?? null : null,
     defaultValue: canPrefill(type) ? f.defaultValue ?? null : null,
     locked: canPrefill(type) ? !!f.locked : false,
+    capturePolicy: isPrintField(type) ? f.capturePolicy ?? null : null,
   });
 
   return (
@@ -861,6 +864,19 @@ function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplica
             Signer can't change this value
           </label>
           <p className="muted small tight">You can also double-click the field on the page to type in it.</p>
+        </>
+      )}
+      {isPrintField(f.type) && (
+        <>
+          <label className="check">
+            <input type="checkbox" checked={f.capturePolicy === 'scanner'} onChange={(e) => onChange({ capturePolicy: e.target.checked ? 'scanner' : null })} />
+            Live fingerprint scanner only
+          </label>
+          <p className="muted small tight">
+            {f.capturePolicy === 'scanner'
+              ? 'The signer must capture this on a ZK9500 scanner through the SignDesk Connector; uploaded images are refused.'
+              : 'The signer can use a scanner or upload an image.'}
+          </p>
         </>
       )}
       {f.type === 'TEXT' && (

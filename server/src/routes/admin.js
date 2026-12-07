@@ -7,6 +7,7 @@ import { parse, badRequest, forbidden, notFound, conflict } from '../http.js';
 import { deleteFile } from '../services/storage.js';
 import { logActivity } from '../services/activity.js';
 import { accessCodeSchema, codeHmac, CODE_TAKEN } from '../services/accessCodes.js';
+import { encrypt, newSecret, pairingCode } from '../services/biometric.js';
 import {
   PERMISSIONS, ADMIN_PAGE_PERMISSIONS, withinOwn, cleanPermissions,
 } from '../services/permissions.js';
@@ -183,6 +184,43 @@ adminRouter.put('/users/:id/access-code', requirePermission('users.manage'), asy
   }
   await logActivity({ user: req.user, action: hmac ? 'Set signer-app access code' : 'Removed signer-app access code', req, target: { type: 'user', id: target.id, label: target.email } });
   res.json({ user: adminUser(await loadUser('u.id = $1', [target.id])) });
+});
+
+/* ----------------------------------------------------------- fingerprint connectors */
+
+const publicConnector = (c) => ({
+  id: c.id, name: c.name, createdAt: c.created_at, createdBy: c.created_by_name ?? null, revokedAt: c.revoked_at,
+  lastSeenAt: c.last_seen_at, lastIp: c.last_ip, device: c.last_device_model ? { model: c.last_device_model, serial: c.last_device_serial } : null,
+  captures: Number(c.captures ?? 0),
+});
+
+adminRouter.get('/connectors', requirePermission('connectors.manage'), async (req, res) => {
+  const { rows } = await query(
+    `SELECT c.*, u.name AS created_by_name,
+            (SELECT count(*) FROM biometric_sessions s WHERE s.connector_id = c.id AND s.captured_at IS NOT NULL) AS captures
+       FROM biometric_connectors c LEFT JOIN users u ON u.id = c.created_by
+      ORDER BY c.revoked_at NULLS FIRST, c.created_at DESC`);
+  res.json({ connectors: rows.map(publicConnector) });
+});
+
+/** Register a connector. The key is shown once, inside the pairing code. */
+adminRouter.post('/connectors', requirePermission('connectors.manage'), async (req, res) => {
+  const { name } = parse(z.object({ name: z.string().trim().min(1).max(80) }), req.body);
+  const secret = newSecret();
+  const { rows } = await query(
+    'INSERT INTO biometric_connectors (name, secret_enc, created_by) VALUES ($1,$2,$3) RETURNING *', [name, encrypt(Buffer.from(secret)), req.user.id]);
+  await logActivity({ user: req.user, action: 'Registered fingerprint connector', req, target: { type: 'connector', id: rows[0].id, label: name } });
+  res.status(201).json({ connector: publicConnector(rows[0]), pairingCode: pairingCode(rows[0].id, secret) });
+});
+
+/** Revoke: its requests are refused from now on and its open capture sessions end. */
+adminRouter.post('/connectors/:id/revoke', requirePermission('connectors.manage'), async (req, res) => {
+  const { rows } = await query(
+    'UPDATE biometric_connectors SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1 RETURNING *', [parse(uuid, req.params.id)]);
+  if (!rows[0]) throw notFound('Connector not found');
+  await query(`UPDATE biometric_sessions SET status = 'CANCELLED', image_enc = NULL WHERE connector_id = $1 AND status IN ('PENDING','CAPTURED')`, [rows[0].id]);
+  await logActivity({ user: req.user, action: 'Revoked fingerprint connector', req, target: { type: 'connector', id: rows[0].id, label: rows[0].name } });
+  res.json({ connector: publicConnector(rows[0]) });
 });
 
 /** Set the teams a user belongs to. */

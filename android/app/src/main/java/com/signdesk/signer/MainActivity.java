@@ -24,23 +24,41 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
+
+import com.signdesk.signer.connector.CaptureService;
+import com.signdesk.signer.connector.GrayscalePng;
+import com.signdesk.signer.connector.PairingCode;
+import com.signdesk.signer.connector.PairingStore;
+import com.signdesk.signer.connector.ServerClient;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * The SignDesk signer app: a full-screen view of the SignDesk server's signer pages (/app).
  * Employees sign in with CNIC + access code, pick a document and sign it on the normal signing page.
  *
  * Native extras for those pages (window.SignDeskNative):
- *   captureFingerprint(requestId, timeoutSec)  scans with a USB scanner; answers via window.__signdeskNativeResult
+ *   connectorStatus()                          live capture: JSON like the Windows connector's /status
+ *   connectorCapture(requestId, sessionId, captureToken, timeoutSec)
+ *                                              live capture for a server session: the image goes straight to the
+ *                                              server, signed with this device's connector key; the page gets
+ *                                              { ok, imageSha256, width, height } or { ok:false, code, error }
+ *   connectorCancel(sessionId)                 stop that capture
+ *   captureFingerprint(requestId, timeoutSec)  older image-only capture (the page gets the image, like an upload)
  *   scannerStatus()                            text describing the scanner
- *   openSettings()                             change the server address
+ *   openSettings()                             server address and fingerprint scanner pairing
+ * Async answers come back via window.__signdeskNativeResult(requestId, json).
  * The bridge only answers pages from the configured server; other sites open in the browser.
  */
 public class MainActivity extends Activity {
@@ -54,6 +72,9 @@ public class MainActivity extends Activity {
     private WebView web;
     private String server;                      // e.g. https://sign.example.com (no trailing slash)
     private FingerprintReader reader;
+    private PairingStore pairing;
+    private CaptureService captures;
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
     private ValueCallback<Uri[]> pendingFiles;
     private Uri cameraPhoto;
     private volatile String currentUrl;          // page now shown; the bridge only serves our server's pages
@@ -92,6 +113,8 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new Bridge(), "SignDeskNative");
 
         reader = FingerprintReader.create(this);
+        pairing = new PairingStore(this, () -> server);
+        captures = new CaptureService(reader, pairing, CaptureService.ClientFactory.forServer(userAgent()), io, BuildConfig.VERSION_NAME);
 
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         server = prefs.getString(KEY_SERVER, BuildConfig.DEFAULT_SERVER);
@@ -194,6 +217,107 @@ public class MainActivity extends Activity {
         dialog.show();
     }
 
+    private static String userAgent() {
+        return "SignDeskSigner/" + BuildConfig.VERSION_NAME + " (Android)";
+    }
+
+    /** Settings: the server address, and pairing this device for live fingerprint capture. */
+    private void showSettings() {
+        CaptureService.Pairing p = pairing.current();
+        String scanner = p != null ? "Fingerprint scanner: paired as \"" + p.name + "\"" : "Fingerprint scanner: not paired";
+        new AlertDialog.Builder(this)
+                .setTitle("Settings")
+                .setItems(new CharSequence[]{"Server address", scanner}, (d, which) -> {
+                    if (which == 0) askForServer(true);
+                    else showPairing();
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    /** Pair this device with the server (Admin → Connectors → Register connector gives the code). */
+    private void showPairing() {
+        CaptureService.Pairing current = pairing.current();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setHint("Pairing code");
+        input.setMinLines(3);
+        box.addView(input);
+
+        String intro = (current != null ? "This device is paired as \"" + current.name + "\". Enter a new code to pair it again.\n\n" : "")
+                + "To capture fingerprints live with the scanner, an administrator registers this device in SignDesk "
+                + "(Admin → Connectors → Register connector) and pastes the pairing code here.\n\n"
+                + "Tip: open SignDesk in this device's browser as an administrator, copy the code there, then paste it here.";
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Fingerprint scanner")
+                .setMessage(intro)
+                .setView(box)
+                .setPositiveButton("Pair", null)
+                .setNegativeButton("Cancel", null);
+        if (current != null) b.setNeutralButton("Unpair", (d, w) -> confirmUnpair());
+        AlertDialog dialog = b.create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            PairingCode code;
+            try {
+                code = PairingCode.parse(input.getText().toString());
+            } catch (IllegalArgumentException e) {
+                input.setError(e.getMessage());
+                return;
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            String target = server;
+            // Captures go to the server this app uses: check that it knows this connector before saving.
+            io.execute(() -> {
+                ServerClient.Result r = new ServerClient(target, code.connectorId, code.secret, userAgent()).check();
+                String name = null;
+                String problem = null;
+                if (r.ok) {
+                    JSONObject c = r.body != null ? r.body.optJSONObject("connector") : null;
+                    name = c != null ? c.optString("name", "") : "";
+                    try {
+                        pairing.save(target, code.connectorId, name, code.secret);
+                    } catch (Exception e) {
+                        problem = "Could not store the key securely on this device: " + e.getMessage();
+                    }
+                } else {
+                    problem = r.status == 0 ? r.error : "The server did not accept this code: " + r.error;
+                }
+                String pairedName = name;
+                String failure = problem;
+                runOnUiThread(() -> {
+                    if (isFinishing()) return;
+                    if (failure != null) {
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                        input.setError(failure);
+                        return;
+                    }
+                    dialog.dismiss();
+                    Toast.makeText(this, "Paired as \"" + pairedName + "\"", Toast.LENGTH_LONG).show();
+                    web.reload();
+                });
+            });
+        }));
+        dialog.show();
+    }
+
+    private void confirmUnpair() {
+        new AlertDialog.Builder(this)
+                .setTitle("Unpair this device?")
+                .setMessage("Live fingerprint capture stops working on this device until it is paired again with a new code. "
+                        + "To stop the old code working anywhere, an administrator should also revoke this connector in Admin → Connectors.")
+                .setPositiveButton("Unpair", (d, w) -> {
+                    captures.cancel(null);
+                    pairing.clear();
+                    web.reload();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     private void showLoadError(String what) {
         if (isFinishing()) return;
         new AlertDialog.Builder(this)
@@ -201,7 +325,7 @@ public class MainActivity extends Activity {
                 .setMessage("Could not open " + server + ".\n\n" + what + "\n\nCheck that this device is on the network (for an office server: the same Wi-Fi as the server)"
                         + " and that the server address is right.")
                 .setPositiveButton("Try again", (d, w) -> openHome())
-                .setNeutralButton("Server settings", (d, w) -> askForServer(true))
+                .setNeutralButton("Settings", (d, w) -> showSettings())
                 .setCancelable(false)
                 .show();
     }
@@ -312,18 +436,27 @@ public class MainActivity extends Activity {
             int t = Math.max(5, Math.min(60, timeoutSec));
             reader.capture(t, new FingerprintReader.Callback() {
                 @Override
-                public void onSuccess(String pngBase64, int quality, String device) {
+                public void onSuccess(FingerprintReader.Image image) {
                     JSONObject o = new JSONObject();
                     try {
-                        o.put("ok", true).put("image", pngBase64).put("device", device);
-                        if (quality >= 0) o.put("quality", quality);
-                    } catch (JSONException ignored) {
+                        byte[] png = GrayscalePng.encode(image.pixels, image.width, image.height);
+                        o.put("ok", true).put("image", Base64.getEncoder().encodeToString(png)).put("device", image.model);
+                        if (image.quality >= 0) o.put("quality", image.quality);
+                        Arrays.fill(png, (byte) 0);
+                    } catch (JSONException | RuntimeException e) {
+                        o = new JSONObject();
+                        try {
+                            o.put("ok", false).put("error", "Could not read the image from the scanner: " + e.getMessage());
+                        } catch (JSONException ignored) {
+                        }
+                    } finally {
+                        Arrays.fill(image.pixels, (byte) 0);
                     }
                     reply(requestId, o);
                 }
 
                 @Override
-                public void onError(String message) {
+                public void onError(String code, String message) {
                     JSONObject o = new JSONObject();
                     try {
                         o.put("ok", false).put("error", message);
@@ -340,8 +473,26 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String connectorStatus() {
+            if (!allowed()) return "{}";
+            return captures.status().toString();
+        }
+
+        @JavascriptInterface
+        public void connectorCapture(String requestId, String sessionId, String captureToken, int timeoutSec) {
+            if (!allowed()) return;
+            captures.capture(sessionId, captureToken, timeoutSec, o -> reply(requestId, o));
+        }
+
+        @JavascriptInterface
+        public void connectorCancel(String sessionId) {
+            if (!allowed()) return;
+            captures.cancel(sessionId);
+        }
+
+        @JavascriptInterface
         public void openSettings() {
-            runOnUiThread(() -> askForServer(true));
+            runOnUiThread(MainActivity.this::showSettings);
         }
 
         private void reply(String requestId, JSONObject o) {
@@ -367,6 +518,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         stopTimers();
         if (reader != null) reader.close();
+        io.shutdownNow();
         web.destroy();
         super.onDestroy();
     }

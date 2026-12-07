@@ -19,6 +19,8 @@ import { templatesRouter } from './routes/templates.js';
 import { employeesRouter } from './routes/employees.js';
 import { documentTypesRouter } from './routes/documentTypes.js';
 import { signerAppRouter } from './routes/signerApp.js';
+import { biometricRouter } from './routes/biometric.js';
+import { purgeBiometric } from './services/biometric.js';
 import { ensureSuperAdmin } from './auth.js';
 
 export function createApp() {
@@ -44,7 +46,11 @@ export function createApp() {
     crossOriginEmbedderPolicy: false,
   }));
   app.use(cookieParser());
-  app.use(express.json({ limit: '12mb' })); // signing payloads carry PNG images
+  app.use(express.json({
+    limit: '12mb', // signing payloads carry PNG images
+    // Connector requests are HMAC-signed over the exact bytes received.
+    verify: (req, res, buf) => { if (req.originalUrl.startsWith('/api/biometric/')) req.rawBody = buf; },
+  }));
 
   // CSRF: the session cookie is SameSite=Lax; additionally require a JSON/XHR request for mutating API calls.
   app.use('/api', (req, res, next) => {
@@ -70,6 +76,7 @@ export function createApp() {
   app.use('/api/employees', employeesRouter);
   app.use('/api/document-types', documentTypesRouter);
   app.use('/api/signer-app', signerAppRouter);
+  app.use('/api/biometric', biometricRouter);
   app.use('/api', () => { throw notFound('Unknown API route'); });
 
   if (config.serveClient && fs.existsSync(path.join(config.clientDist, 'index.html'))) {
@@ -86,6 +93,10 @@ async function main() {
   await migrate();
   await ensureSuperAdmin();
   await getSigningCert();
+  // Remove expired fingerprint images and old capture records now and every 5 minutes.
+  const purge = () => purgeBiometric().catch((e) => console.error('[biometric] purge failed', e));
+  await purge();
+  setInterval(purge, 5 * 60 * 1000).unref();
   const app = createApp();
   app.listen(config.port, () => {
     console.log(`[${config.appName}] API listening on http://localhost:${config.port}`);

@@ -5,37 +5,35 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Bitmap;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Base64;
 
 import com.signdesk.signer.FingerprintReader;
 import com.zkteco.android.biometric.core.device.ParameterHelper;
 import com.zkteco.android.biometric.core.device.TransportType;
-import com.zkteco.android.biometric.core.utils.ToolUtils;
 import com.zkteco.android.biometric.module.fingerprintreader.FingerprintCaptureListener;
 import com.zkteco.android.biometric.module.fingerprintreader.FingerprintSensor;
 import com.zkteco.android.biometric.module.fingerprintreader.FingprintFactory;
 import com.zkteco.android.biometric.module.fingerprintreader.exception.FingerprintException;
 
-import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * ZKTeco USB fingerprint scanners (ZK9500, SLK20R, Live20R, ZK4500 ...) through ZKTeco's
  * ZKFinger SDK for Android, connected to the phone or tablet with a USB-OTG cable.
  *
  * Written against the SDK's published sample API (FingprintFactory / FingerprintSensor /
- * FingerprintCaptureListener). Class or method names can differ between SDK versions: if this file
- * doesn't compile with your SDK, compare it with the sample app that comes with the SDK.
+ * FingerprintCaptureListener). NOT YET TESTED with the SDK files or a real scanner: class or method
+ * names can differ between SDK versions; if this file doesn't compile with your SDK, compare it with
+ * the sample app that comes with the SDK.
  *
- * Only the image is used (stamped into the document); no templates are stored or matched.
+ * Only the raw image is used. Template extraction callbacks are ignored: nothing is stored or matched.
  */
 public class ZkFingerprintReader implements FingerprintReader {
 
@@ -47,6 +45,17 @@ public class ZkFingerprintReader implements FingerprintReader {
     private final Handler main = new Handler(Looper.getMainLooper());
     private FingerprintSensor sensor;
     private UsbDevice openDevice;
+    /** The capture in progress, if any: finishing it is done once, by whoever gets there first. */
+    private final AtomicReference<Pending> pending = new AtomicReference<>();
+
+    private static final class Pending {
+        final Callback callback;
+        Runnable timeout;
+
+        Pending(Callback callback) {
+            this.callback = callback;
+        }
+    }
 
     public ZkFingerprintReader(Context context) {
         this.context = context.getApplicationContext();
@@ -60,17 +69,32 @@ public class ZkFingerprintReader implements FingerprintReader {
         return null;
     }
 
+    private static String model(UsbDevice d) {
+        String p = d.getProductName();
+        return p != null && !p.trim().isEmpty() ? "ZKTeco " + p.trim() : "ZKTeco scanner";
+    }
+
+    private String serial(UsbDevice d) {
+        if (!usb.hasPermission(d)) return null;
+        try {
+            return d.getSerialNumber();
+        } catch (SecurityException e) {
+            return null;
+        }
+    }
+
     @Override
-    public String status() {
+    public Info info() {
         UsbDevice d = findScanner();
-        return d == null ? "No ZKTeco scanner connected" : "ZKTeco scanner connected (" + d.getProductName() + ")";
+        if (d == null) return new Info(false, null, null, "No ZKTeco scanner connected. Connect it with the USB-OTG cable.");
+        return new Info(true, model(d), serial(d), null);
     }
 
     @Override
     public void capture(int timeoutSec, Callback callback) {
         UsbDevice device = findScanner();
         if (device == null) {
-            callback.onError("No fingerprint scanner found. Connect the ZKTeco scanner with the USB-OTG cable and try again.");
+            callback.onError(NO_DEVICE, "No fingerprint scanner found. Connect the ZKTeco scanner with the USB-OTG cable and try again.");
             return;
         }
         if (usb.hasPermission(device)) {
@@ -78,7 +102,7 @@ public class ZkFingerprintReader implements FingerprintReader {
         } else {
             requestPermission(device, granted -> {
                 if (granted) startCapture(device, timeoutSec, callback);
-                else callback.onError("Allow SignDesk to use the scanner when Android asks, then try again.");
+                else callback.onError(DEVICE_ERROR, "SignDesk was not allowed to use the scanner. Allow it when Android asks, then try again.");
             });
         }
     }
@@ -115,32 +139,46 @@ public class ZkFingerprintReader implements FingerprintReader {
         openDevice = device;
     }
 
+    /** Ends the capture in progress (if it is still this one) and returns its callback. */
+    private Callback finish(Pending p) {
+        if (p == null || !pending.compareAndSet(p, null)) return null;
+        if (p.timeout != null) main.removeCallbacks(p.timeout);
+        stop();
+        return p.callback;
+    }
+
     private void startCapture(UsbDevice device, int timeoutSec, Callback callback) {
-        AtomicBoolean finished = new AtomicBoolean(false);
-        Runnable timeout = () -> {
-            if (finished.compareAndSet(false, true)) {
-                stop();
-                callback.onError("No finger detected. Place your thumb flat on the scanner and try again.");
-            }
+        final Pending self = new Pending(callback);
+        self.timeout = () -> {
+            Callback cb = finish(self);
+            if (cb != null) cb.onError(TIMEOUT, "No finger was detected in time.");
         };
+        if (!pending.compareAndSet(null, self)) {
+            callback.onError(DEVICE_ERROR, "The scanner is busy with another capture.");
+            return;
+        }
         try {
             ensureOpen(device);
             final FingerprintSensor s = sensor;
+            final String model = model(device);
+            final String serial = serial(device);
             s.setFingerprintCaptureListener(0, new FingerprintCaptureListener() {
                 @Override
                 public void captureOK(byte[] fpImage) {
-                    if (!finished.compareAndSet(false, true)) return;
-                    main.removeCallbacks(timeout);
-                    stop();
-                    try {
-                        Bitmap bmp = ToolUtils.renderCroppedGreyScaleBitmap(fpImage, s.getImageWidth(), s.getImageHeight());
-                        ByteArrayOutputStream out = new ByteArrayOutputStream();
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
-                        String name = device.getProductName() != null ? "ZKTeco " + device.getProductName() : "ZKTeco scanner";
-                        callback.onSuccess(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP), -1, name);
-                    } catch (Throwable t) {
-                        callback.onError("Could not read the image from the scanner: " + t.getMessage());
+                    Callback cb = finish(self);
+                    if (cb == null) {
+                        if (fpImage != null) Arrays.fill(fpImage, (byte) 0);
+                        return;
                     }
+                    int w = s.getImageWidth();
+                    int h = s.getImageHeight();
+                    if (fpImage == null || w <= 0 || h <= 0 || fpImage.length < w * h) {
+                        cb.onError(DEVICE_ERROR, "The scanner returned an incomplete image.");
+                        return;
+                    }
+                    byte[] pixels = Arrays.copyOf(fpImage, w * h);
+                    Arrays.fill(fpImage, (byte) 0);
+                    cb.onSuccess(new Image(pixels, w, h, -1, model, serial));
                 }
 
                 @Override
@@ -150,6 +188,7 @@ public class ZkFingerprintReader implements FingerprintReader {
 
                 @Override
                 public void extractOK(byte[] fpTemplate) {
+                    if (fpTemplate != null) Arrays.fill(fpTemplate, (byte) 0);   // templates are not used
                 }
 
                 @Override
@@ -157,13 +196,18 @@ public class ZkFingerprintReader implements FingerprintReader {
                 }
             });
             s.startCapture(0);
-            main.postDelayed(timeout, timeoutSec * 1000L);
+            main.postDelayed(self.timeout, timeoutSec * 1000L);
         } catch (Throwable t) {
-            if (finished.compareAndSet(false, true)) {
-                closeSensor();
-                callback.onError("The scanner could not start: " + t.getMessage());
-            }
+            Callback cb = finish(self);
+            closeSensor();
+            if (cb != null) cb.onError(DEVICE_ERROR, "The scanner could not start: " + t.getMessage());
         }
+    }
+
+    @Override
+    public void cancel() {
+        Callback cb = finish(pending.get());
+        if (cb != null) cb.onError(CANCELLED, "The capture was cancelled.");
     }
 
     private synchronized void stop() {
@@ -188,6 +232,7 @@ public class ZkFingerprintReader implements FingerprintReader {
 
     @Override
     public void close() {
+        cancel();
         closeSensor();
     }
 }
