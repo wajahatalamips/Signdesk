@@ -97,6 +97,8 @@ export function createApp() {
 }
 
 async function main() {
+  // Signing links, reset emails and pairing codes use APP_URL: without it they point at localhost.
+  if (!process.env.APP_URL) console.warn(`[config] APP_URL is not set: signing links will use ${config.appUrl}. Set it to the address people use, e.g. http://192.168.1.10:5173 or https://sign.company.local`);
   await ensureStorage();
   await migrate();
   await ensureSuperAdmin();

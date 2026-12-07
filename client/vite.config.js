@@ -47,6 +47,9 @@ export default defineConfig({
   server: {
     port: 5173,
     host: true,   // reachable from phones/tablets on the same network (signer app testing)
+    // Domain names the dev server answers to (IP addresses always work). Add more with
+    // ALLOWED_HOSTS=a.example.com,b.example.com
+    allowedHosts: ['ehr.ipsbpo.com', ...(process.env.ALLOWED_HOSTS || '').split(',').map((h) => h.trim()).filter(Boolean)],
     proxy: { '/api': 'http://localhost:4000' },
   },
   build: { chunkSizeWarningLimit: 1500 },
