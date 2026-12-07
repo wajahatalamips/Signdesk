@@ -50,13 +50,21 @@ function flowhcmError(data, text, fallback) {
   return data?.message || data?.Message || data?.error || fallback || text?.slice(0, 200) || 'FlowHCM request failed';
 }
 
+/** "FlowHCM <step> failed (HTTP 500): <FlowHCM's message>", also written to the server log with FlowHCM's full reply. */
+function stepError(step, res, data, text, fallback) {
+  console.warn(`[flowhcm] ${step} → HTTP ${res.status}: ${(text || '').slice(0, 500)}`);
+  const msg = flowhcmError(data, text, fallback);
+  const detail = data?.ExceptionMessage || data?.MessageDetail || '';
+  return `FlowHCM ${step} failed (HTTP ${res.status}): ${msg}${detail && detail !== msg ? ` ${detail}` : ''}`;
+}
+
 /** Step 1 — IntegrationLogin → myToken. */
 async function login() {
   const { loginUrl } = config.flowhcm;
   if (!loginUrl) throw new Error('FLOWHCM_LOGIN_URL is not set');
   const { res, data, text } = await postJson(loginUrl, { body: credentialsBody() });
   if (!res.ok || (data.code != null && Number(data.code) !== 200)) {
-    throw new Error(flowhcmError(data, text, `FlowHCM login failed (${res.status})`));
+    throw new Error(stepError('IntegrationLogin', res, data, text, 'login rejected'));
   }
   const myToken = data?.informations?.[0]?.myToken;
   if (!myToken) throw new Error(flowhcmError(data, text, 'FlowHCM login did not return a token'));
@@ -92,11 +100,11 @@ async function fetchEmployees(authToken) {
     body: credentialsBody(),
   });
   if (!res.ok) {
-    throw badRequest(flowhcmError(data, text, `FlowHCM employee list failed (${res.status})`));
+    throw badRequest(stepError('GetEmployeeList', res, data, text, 'request failed'));
   }
   const nested = data?.employeesGetRequest;
   if (!Array.isArray(nested)) {
-    throw badRequest(flowhcmError(data, text, 'Unexpected FlowHCM employee list response'));
+    throw badRequest(stepError('GetEmployeeList', res, data, text, 'unexpected response (no employeesGetRequest list)'));
   }
   // API wraps the list as [[ {...}, {...} ]]
   return nested.flat().filter((row) => row && typeof row === 'object');
