@@ -35,6 +35,7 @@ export default function DocumentEditor({ mode = 'document' }) {
   const [activeRecipient, setActiveRecipient] = useState(null);
   const [tool, setTool] = useState(null);
   const [selected, setSelected] = useState(null);
+  const [sheetOpen, setSheetOpen] = useState(false);   // phones/tablets: settings slide up over the page
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -347,8 +348,13 @@ export default function DocumentEditor({ mode = 'document' }) {
   const sel = fields.find((f) => f.key === selected);
 
   return (
-    <div className="editor">
+    <div className={`editor has-sheet ${sheetOpen ? 'sheet-open' : ''}`}>
+      <div className="sheet-backdrop" onClick={() => setSheetOpen(false)} />
       <aside className="editor-side">
+        <div className="sheet-head">
+          <b>{selected ? 'Field settings' : 'Signers & fields'}</b>
+          <button type="button" className="btn small primary" onClick={() => setSheetOpen(false)}>Done</button>
+        </div>
         {isTpl ? <Link to="/templates" className="small">← Documents</Link> : <Link to={employee ? '/employees' : '/'} className="small">← {employee ? 'Employees' : 'Signing requests'}</Link>}
         {employee && <div className="alert info small">Agreement for <b>{employee.fullName}</b> ({employee.employeeCode}). They're already added as the signer: place their signature fields, then create the signing link.</div>}
         <label className="field-label">{isTpl ? 'Document name' : 'Document title'}
@@ -423,7 +429,7 @@ export default function DocumentEditor({ mode = 'document' }) {
                 key={type}
                 type="button"
                 className={`tool ${tool === type ? 'active' : ''}`}
-                onClick={() => setTool(tool === type ? null : type)}
+                onClick={() => { setTool(tool === type ? null : type); setSheetOpen(false); }}
                 draggable={!!activeRecipient}
                 onDragStart={(e) => {
                   e.dataTransfer.setData(FIELD_DRAG_TYPE, type);
@@ -491,6 +497,15 @@ export default function DocumentEditor({ mode = 'document' }) {
       </aside>
 
       <section className={`editor-canvas ${tool ? 'placing' : ''}`}>
+        {tool && (
+          <div className="place-hint">
+            <span>Tap the page where the <b>{FIELD_TYPES[tool]?.label.toLowerCase()}</b> field goes</span>
+            <button type="button" className="btn small ghost" onClick={() => setTool(null)}>Cancel</button>
+          </div>
+        )}
+        <button type="button" className="sheet-toggle btn primary" onClick={() => setSheetOpen(true)}>
+          {selected ? '⚙ Field settings' : '☰ Signers & fields'}
+        </button>
         <PdfViewer
           load={load}
           onPagesLoaded={setPageInfos}
