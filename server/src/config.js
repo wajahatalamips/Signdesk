@@ -61,4 +61,15 @@ export const config = {
     // Max clock difference accepted on connector request signatures.
     clockSkewSeconds: 300,
   },
+  // FlowHCM IPS integration (Employees sync). Leave blank to hide the sync button.
+  flowhcm: {
+    loginUrl: (process.env.FLOWHCM_LOGIN_URL || '').trim(),
+    employeesUrl: (process.env.FLOWHCM_EMPLOYEES_URL || '').trim(),
+    email: (process.env.FLOWHCM_EMAIL || '').trim(),
+    password: process.env.FLOWHCM_PASSWORD || '',
+    // Short integration key sent in the JSON body as "Token" (e.g. TKVs2).
+    token: (process.env.FLOWHCM_TOKEN || '').trim(),
+    // Optional: long auth header from IntegrationLogin / Postman "Token" header.
+    authToken: (process.env.FLOWHCM_AUTH_TOKEN || '').trim(),
+  },
 };

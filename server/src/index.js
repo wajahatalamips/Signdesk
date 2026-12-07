@@ -64,7 +64,13 @@ export function createApp() {
     await pool.query('SELECT 1');
     res.json({ ok: true, app: config.appName });
   });
-  app.get('/api/config', (req, res) => res.json({ appName: config.appName, allowSignup: config.allowSignup }));
+  app.get('/api/config', (req, res) => res.json({
+    appName: config.appName,
+    allowSignup: config.allowSignup,
+    flowhcmConfigured: !!(config.flowhcm.employeesUrl
+      && config.flowhcm.email && config.flowhcm.password && config.flowhcm.token
+      && (config.flowhcm.loginUrl || config.flowhcm.authToken)),
+  }));
   app.use('/api/auth', authRouter);
   app.use('/api/documents', documentsRouter);
   app.use('/api/sign', signRouter);

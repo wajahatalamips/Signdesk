@@ -4,6 +4,7 @@ import { query } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
 import { parse, notFound, conflict } from '../http.js';
 import { logActivity } from '../services/activity.js';
+import { flowhcmConfigured, syncEmployeesFromFlowhcm } from '../services/flowhcm.js';
 
 // The organisation's employee register, and the agreements sent to each employee.
 export const employeesRouter = Router();
@@ -71,6 +72,18 @@ employeesRouter.get('/', async (req, res) => {
       ORDER BY number`, [q]);
   const docs = await documentsFor(rows.map((r) => r.id));
   res.json({ employees: rows.map((e) => publicEmployee(e, docs.get(e.id) || [])) });
+});
+
+/** Pull employees from FlowHCM and upsert into the local employees table. */
+employeesRouter.post('/sync-flowhcm', requirePermission('employees.manage'), async (req, res) => {
+  const summary = await syncEmployeesFromFlowhcm({ createdBy: req.user.id });
+  await logActivity({
+    user: req.user,
+    action: 'Employees synced from FlowHCM',
+    req,
+    target: { type: 'employees', id: null, label: `${summary.created} created, ${summary.updated} updated` },
+  });
+  res.json({ ok: true, flowhcmConfigured: flowhcmConfigured(), ...summary });
 });
 
 employeesRouter.get('/:id', async (req, res) => {

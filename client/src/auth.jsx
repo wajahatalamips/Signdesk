@@ -11,12 +11,14 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(undefined); // undefined = loading, null = signed out
   const [appName, setAppName] = useState('SignDesk');
   const [allowSignup, setAllowSignup] = useState(true);
+  const [flowhcmConfigured, setFlowhcmConfigured] = useState(false);
 
   useEffect(() => {
     api('/auth/me').then((d) => setUser(d.user)).catch(() => setUser(null));
     api('/config').then((c) => {
       setAppName(c.appName);
       setAllowSignup(c.allowSignup !== false);
+      setFlowhcmConfigured(!!c.flowhcmConfigured);
       document.title = c.appName;
     }).catch(() => {});
   }, []);
@@ -40,7 +42,7 @@ export function AuthProvider({ children }) {
 
   return (
     <AuthContext.Provider value={{
-      user, setUser, login, register, logout, appName, allowSignup, can, canAny,
+      user, setUser, login, register, logout, appName, allowSignup, flowhcmConfigured, can, canAny,
       isAdmin: canAny(...ADMIN_PAGE_PERMISSIONS),
       isSuperAdmin: user?.role?.key === 'SUPER_ADMIN',
     }}>

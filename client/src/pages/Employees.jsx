@@ -6,6 +6,8 @@ import Modal from '../components/Modal.jsx';
 import { StatusBadge } from '../components/Layout.jsx';
 import { STATUS_LABEL } from '../fields.js';
 
+const PAGE_SIZES = [25, 50, 100, 200];
+
 /** Format as 12345-1234567-1 while typing. */
 const formatCnic = (v) => {
   const d = v.replace(/\D/g, '').slice(0, 13);
@@ -13,14 +15,18 @@ const formatCnic = (v) => {
 };
 
 export default function Employees() {
-  const { can } = useAuth();
+  const { can, flowhcmConfigured } = useAuth();
   const nav = useNavigate();
   const [employees, setEmployees] = useState(null);
   const [q, setQ] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [editing, setEditing] = useState(null);     // employee, or {} for new
   const [removing, setRemoving] = useState(null);
   const [uploadingFor, setUploadingFor] = useState(null);
+  const [syncing, setSyncing] = useState(false);
   const fileRef = useRef(null);
   const target = useRef(null);
   const manage = can('employees.manage');
@@ -33,6 +39,15 @@ export default function Employees() {
     const t = setTimeout(load, 250);
     return () => clearTimeout(t);
   }, [load]);
+
+  useEffect(() => { setPage(1); }, [q, pageSize]);
+
+  const total = employees?.length ?? 0;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize) || 1);
+  const safePage = Math.min(page, totalPages);
+  const start = total === 0 ? 0 : (safePage - 1) * pageSize;
+  const end = Math.min(start + pageSize, total);
+  const pageRows = employees ? employees.slice(start, end) : [];
 
   const pickFile = (emp) => {
     target.current = emp;
@@ -63,90 +78,140 @@ export default function Employees() {
     }
   };
 
+  const syncFlowhcm = async () => {
+    setSyncing(true);
+    setError('');
+    setNotice('');
+    try {
+      const d = await api('/employees/sync-flowhcm', { method: 'POST' });
+      setNotice(`FlowHCM sync: ${d.created} added, ${d.updated} updated, ${d.skipped} skipped (${d.fetched} fetched).`);
+      load();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   return (
-    <div className="page">
+    <div className="page page-full employees-page">
       <div className="page-head">
         <div>
           <h1>Employees</h1>
           <p className="muted">Employee records and the agreements they have signed.</p>
         </div>
-        {manage && <button type="button" className="btn primary" onClick={() => setEditing({})}>+ Add employee</button>}
+        {manage && (
+          <div className="page-head-actions">
+            {flowhcmConfigured && (
+              <button type="button" className="btn ghost" disabled={syncing} onClick={syncFlowhcm}>
+                {syncing ? 'Syncing…' : 'Sync from FlowHCM'}
+              </button>
+            )}
+            <button type="button" className="btn primary" onClick={() => setEditing({})}>+ Add employee</button>
+          </div>
+        )}
       </div>
       <input ref={fileRef} type="file" accept="application/pdf" hidden onChange={(e) => upload(e.target.files?.[0])} />
       <div className="toolbar">
-        <input className="input search" placeholder="Search code, name, father name, CNIC or email" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="input search grow" placeholder="Search code, name, father name, CNIC or email" value={q} onChange={(e) => setQ(e.target.value)} />
+        {employees && (
+          <span className="muted small nowrap">{total.toLocaleString()} employee{total === 1 ? '' : 's'}</span>
+        )}
       </div>
       {error && <div className="alert error">{error}</div>}
+      {notice && <div className="alert success">{notice}</div>}
       {employees === null ? (
         <div className="center-block"><div className="spinner" /></div>
       ) : (
-        <div className="table-wrap">
-          <table className="table employees">
-            <thead>
-              <tr>
-                <th>ID</th><th>Employee code</th><th>Full name</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Signed documents</th>
-                {(manage || canUpload) && <th>Actions</th>}
-              </tr>
-            </thead>
-            <tbody>
-              {employees.map((e) => {
-                const signed = e.documents.filter((d) => d.status === 'COMPLETED');
-                const open = e.documents.filter((d) => d.status !== 'COMPLETED');
-                return (
-                  <tr key={e.id}>
-                    <td className="muted">{e.number}</td>
-                    <td><b>{e.employeeCode}</b></td>
-                    <td>
-                      {e.fullName}
-                      {e.appLockedUntil && <div><span className="badge status-declined" title="Too many wrong access codes were entered for this CNIC in the signer app">App locked</span></div>}
-                    </td>
-                    <td>{e.fatherName || <span className="muted">—</span>}</td>
-                    <td className="nowrap">{e.cnic}</td>
-                    <td className="small">{e.email ? <a href={`mailto:${e.email}`}>{e.email}</a> : <span className="muted">—</span>}</td>
-                    <td>
-                      {signed.length ? (
-                        <ul className="doc-links">
-                          {signed.map((d) => (
-                            <li key={d.id}>
-                              <Link to={`/documents/${d.id}`}>{d.title}</Link>
-                              <span className="muted small"> · {new Date(d.completedAt).toLocaleDateString()}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : <span className="muted small">None yet</span>}
-                      {open.length > 0 && (
-                        <details className="small">
-                          <summary className="muted">{open.length} not signed yet</summary>
+        <div className="employees-table-panel">
+          <div className="table-wrap employees-table-wrap">
+            <table className="table employees">
+              <thead>
+                <tr>
+                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Signed documents</th>
+                  {(manage || canUpload) && <th>Actions</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {pageRows.map((e) => {
+                  const signed = e.documents.filter((d) => d.status === 'COMPLETED');
+                  const open = e.documents.filter((d) => d.status !== 'COMPLETED');
+                  return (
+                    <tr key={e.id}>
+                      <td className="muted">{e.number}</td>
+                      <td><b>{e.employeeCode}</b></td>
+                      <td>
+                        {e.fullName}
+                        {e.appLockedUntil && <div><span className="badge status-declined" title="Too many wrong access codes were entered for this CNIC in the signer app">App locked</span></div>}
+                      </td>
+                      <td>{e.fatherName || <span className="muted">—</span>}</td>
+                      <td className="nowrap">{e.cnic}</td>
+                      <td className="small">{e.email ? <a href={`mailto:${e.email}`}>{e.email}</a> : <span className="muted">—</span>}</td>
+                      <td>
+                        {signed.length ? (
                           <ul className="doc-links">
-                            {open.map((d) => (
-                              <li key={d.id}><Link to={`/documents/${d.id}`}>{d.title}</Link> <StatusBadge status={d.status} label={STATUS_LABEL[d.status]} /></li>
+                            {signed.map((d) => (
+                              <li key={d.id}>
+                                <Link to={`/documents/${d.id}`}>{d.title}</Link>
+                                <span className="muted small"> · {new Date(d.completedAt).toLocaleDateString()}</span>
+                              </li>
                             ))}
                           </ul>
-                        </details>
-                      )}
-                    </td>
-                    {(manage || canUpload) && (
-                      <td className="actions">
-                        {canUpload && (
-                          <button type="button" className="btn small primary" disabled={!!uploadingFor} onClick={() => pickFile(e)}>
-                            {uploadingFor === e.id ? 'Uploading…' : 'Upload agreement'}
-                          </button>
+                        ) : <span className="muted small">None yet</span>}
+                        {open.length > 0 && (
+                          <details className="small">
+                            <summary className="muted">{open.length} not signed yet</summary>
+                            <ul className="doc-links">
+                              {open.map((d) => (
+                                <li key={d.id}><Link to={`/documents/${d.id}`}>{d.title}</Link> <StatusBadge status={d.status} label={STATUS_LABEL[d.status]} /></li>
+                              ))}
+                            </ul>
+                          </details>
                         )}
-                        {manage && e.appLockedUntil && (
-                          <button type="button" className="btn small ghost" onClick={async () => {
-                            try { await api(`/employees/${e.id}/app-lock`, { method: 'DELETE' }); load(); } catch (err) { setError(err.message); }
-                          }}>Unlock app</button>
-                        )}
-                        {manage && <button type="button" className="btn small ghost" onClick={() => setEditing(e)}>Edit</button>}
-                        {manage && <button type="button" className="btn small ghost danger" onClick={() => setRemoving(e)}>Delete</button>}
                       </td>
-                    )}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-          {employees.length === 0 && <div className="empty">{q ? 'No employees match.' : 'No employees yet.'}</div>}
+                      {(manage || canUpload) && (
+                        <td className="actions">
+                          {canUpload && (
+                            <button type="button" className="btn small primary" disabled={!!uploadingFor} onClick={() => pickFile(e)}>
+                              {uploadingFor === e.id ? 'Uploading…' : 'Upload agreement'}
+                            </button>
+                          )}
+                          {manage && e.appLockedUntil && (
+                            <button type="button" className="btn small ghost" onClick={async () => {
+                              try { await api(`/employees/${e.id}/app-lock`, { method: 'DELETE' }); load(); } catch (err) { setError(err.message); }
+                            }}>Unlock app</button>
+                          )}
+                          {manage && <button type="button" className="btn small ghost" onClick={() => setEditing(e)}>Edit</button>}
+                          {manage && <button type="button" className="btn small ghost danger" onClick={() => setRemoving(e)}>Delete</button>}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {employees.length === 0 && <div className="empty">{q ? 'No employees match.' : 'No employees yet.'}</div>}
+          </div>
+          {total > 0 && (
+            <div className="pagination">
+              <label className="pagination-size">
+                Rows
+                <select className="input" value={pageSize} onChange={(e) => setPageSize(Number(e.target.value))}>
+                  {PAGE_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
+                </select>
+              </label>
+              <span className="muted small">
+                {start + 1}–{end} of {total.toLocaleString()}
+              </span>
+              <div className="pagination-nav">
+                <button type="button" className="btn small ghost" disabled={safePage <= 1} onClick={() => setPage(1)}>First</button>
+                <button type="button" className="btn small ghost" disabled={safePage <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Prev</button>
+                <span className="pagination-page">Page {safePage} / {totalPages}</span>
+                <button type="button" className="btn small ghost" disabled={safePage >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>Next</button>
+                <button type="button" className="btn small ghost" disabled={safePage >= totalPages} onClick={() => setPage(totalPages)}>Last</button>
+              </div>
+            </div>
+          )}
         </div>
       )}
       {editing && <EmployeeForm employee={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load(); }} />}
