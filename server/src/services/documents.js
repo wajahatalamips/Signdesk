@@ -12,7 +12,10 @@ export async function loadDocument(id) {
 }
 
 export async function loadRecipients(documentId) {
-  const { rows } = await query('SELECT * FROM recipients WHERE document_id = $1 ORDER BY sort_order, name', [documentId]);
+  const { rows } = await query(
+    `SELECT r.*, e.employee_code, e.full_name AS employee_name
+       FROM recipients r LEFT JOIN employees e ON e.id = r.employee_id
+      WHERE r.document_id = $1 ORDER BY r.sort_order, r.name`, [documentId]);
   return rows;
 }
 

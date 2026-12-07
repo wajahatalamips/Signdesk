@@ -3,6 +3,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
+import { employeeSigner } from '../services/employeeSigners.js';
 import { config } from '../config.js';
 import { query, tx } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
@@ -73,8 +74,12 @@ const publicRecipient = (r, { includeLink = true } = {}) => ({
   hasAccessCode: !!r.access_code_hash,
   contactId: r.contact_id,
   roleName: r.role_name,
+  // A signer picked from the employee list (or the employee an agreement is for).
+  employee: r.employee_id ? { id: r.employee_id, code: r.employee_code ?? null, name: r.employee_name ?? null } : null,
+  // Signs only in the SignDesk Signer app: there is no link to share.
+  signerAppOnly: !!r.signer_app_only,
   // Signing links let the holder sign as that person, so only the owner gets them.
-  link: includeLink ? signingLink(r.token) : null,
+  link: includeLink && !r.signer_app_only ? signingLink(r.token) : null,
   viewedAt: r.viewed_at,
   signedAt: r.signed_at,
   declineReason: r.decline_reason,
@@ -198,6 +203,7 @@ const setupSchema = z.object({
     accessCode: z.string().max(64).optional(),
     contactId: z.string().uuid().optional().nullable(),   // picked from the contact book
     saveToContacts: z.boolean().optional(),               // add this signer to the contact book
+    employeeId: z.string().uuid().optional().nullable(),  // picked from the employee list
   })).max(20),
   fields: z.array(z.object({
     recipientKey: z.string().min(1).max(64),
@@ -268,28 +274,40 @@ documentsRouter.put('/:id/setup', async (req, res) => {
   }
 
   await tx(async (c) => {
-    const existing = (await c.query('SELECT id FROM recipients WHERE document_id = $1', [doc.id])).rows.map((r) => r.id);
+    const current = new Map((await c.query('SELECT id, employee_id, signer_app_only FROM recipients WHERE document_id = $1', [doc.id])).rows.map((r) => [r.id, r]));
+    const existing = [...current.keys()];
     const keep = body.recipients.map((r) => r.key).filter((k) => existing.includes(k));
     await c.query('DELETE FROM fields WHERE document_id = $1', [doc.id]);
     await c.query('DELETE FROM recipients WHERE document_id = $1 AND NOT (id = ANY($2::uuid[]))', [doc.id, keep]);
     const idByKey = new Map();
     for (const [i, r] of body.recipients.entries()) {
-      const codeHash = r.accessCode === undefined ? undefined : r.accessCode === '' ? null : await bcrypt.hash(r.accessCode, 10);
+      const before = current.get(r.key);
+      // An employee signer: name from the employee record, no email or access code. Picked in the editor, they
+      // sign only in the Signer app; an agreement from the Employees page keeps its link as before.
+      // employeeId left out (older pages): keep the signer's current employee link; null removes it.
+      const employeeId = r.employeeId === undefined ? before?.employee_id ?? null : r.employeeId;
+      const emp = employeeId ? await employeeSigner(c, employeeId, { allowInactive: before?.employee_id === employeeId }) : null;
+      const appOnly = emp ? (before?.employee_id === emp.id ? before.signer_app_only : true) : false;
+      const name = emp ? emp.full_name : r.name;
+      const email = appOnly ? null : r.email || null;
+      let codeHash = r.accessCode === undefined ? undefined : r.accessCode === '' ? null : await bcrypt.hash(r.accessCode, 10);
+      if (appOnly) codeHash = null;
       // Signers' contacts live in the document owner's contact book, whoever edits the draft.
-      const contactId = await resolveContact(c, doc.owner_id, r);
-      if (existing.includes(r.key)) {
+      const contactId = emp ? null : await resolveContact(c, doc.owner_id, r);
+      if (before) {
         await c.query(
           `UPDATE recipients SET name = $2, email = $3, sort_order = $4, color = COALESCE($5, color),
-                  access_code_hash = CASE WHEN $6::boolean THEN $7 ELSE access_code_hash END, contact_id = $8
+                  access_code_hash = CASE WHEN $6::boolean THEN $7 ELSE access_code_hash END, contact_id = $8,
+                  employee_id = $9, signer_app_only = $10
             WHERE id = $1`,
-          [r.key, r.name, r.email || null, i + 1, r.color ?? null, codeHash !== undefined, codeHash ?? null, contactId],
+          [r.key, name, email, i + 1, r.color ?? null, codeHash !== undefined, codeHash ?? null, contactId, emp?.id ?? null, appOnly],
         );
         idByKey.set(r.key, r.key);
       } else {
         const { rows } = await c.query(
-          `INSERT INTO recipients (document_id, name, email, sort_order, color, access_code_hash, contact_id)
-           VALUES ($1,$2,$3,$4,COALESCE($5,'#2563eb'),$6,$7) RETURNING id`,
-          [doc.id, r.name, r.email || null, i + 1, r.color ?? null, codeHash ?? null, contactId],
+          `INSERT INTO recipients (document_id, name, email, sort_order, color, access_code_hash, contact_id, employee_id, signer_app_only)
+           VALUES ($1,$2,$3,$4,COALESCE($5,'#2563eb'),$6,$7,$8,$9) RETURNING id`,
+          [doc.id, name, email, i + 1, r.color ?? null, codeHash ?? null, contactId, emp?.id ?? null, appOnly],
         );
         idByKey.set(r.key, rows[0].id);
       }

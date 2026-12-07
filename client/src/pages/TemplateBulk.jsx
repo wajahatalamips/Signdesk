@@ -129,7 +129,7 @@ export default function TemplateBulk() {
     const exportResults = () => download(`${tpl.template.title.replace(/[^\w.-]+/g, '_')}-links.csv`, toCsv([
       ['Row', 'Document', 'Role', 'Name', 'Email', 'Signing link', 'Error'],
       ...result.results.flatMap((r) => (r.ok
-        ? r.document.signers.map((s) => [r.row, r.document.title, s.role, s.name, s.email || '', s.link, ''])
+        ? r.document.signers.map((s) => [r.row, r.document.title, s.role, s.name, s.email || '', s.link || 'Signs in the SignDesk Signer app', ''])
         : [[r.row, '', '', '', '', '', r.error]])),
     ]));
     return (
@@ -159,8 +159,10 @@ export default function TemplateBulk() {
                     {r.ok && r.document.signers.map((s) => (
                       <div key={s.role} className="bulk-link">
                         <span className="nowrap"><b>{s.role}:</b> {s.name}</span>
-                        <input className="input mono" readOnly value={s.link} onFocus={(e) => e.target.select()} />
-                        <CopyButton text={s.link} />
+                        {s.link ? <>
+                          <input className="input mono" readOnly value={s.link} onFocus={(e) => e.target.select()} />
+                          <CopyButton text={s.link} />
+                        </> : <span className="muted small">Signs in the SignDesk Signer app</span>}
                       </div>
                     ))}
                   </td>

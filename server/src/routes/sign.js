@@ -42,6 +42,13 @@ async function loadSigner(req, res, next) {
       throw new HttpError(401, 'Incorrect access code', { needsAccessCode: true });
     }
   }
+  // An employee picked as a signer signs only in the SignDesk Signer app, unlocked for that employee.
+  if (signer.signer_app_only) {
+    const session = await findSignerSession(String(req.get('x-signer-app') || ''));
+    if (!session || session.id !== signer.employee_id) {
+      throw new HttpError(403, 'This document is signed in the SignDesk Signer app. Ask a staff member to unlock the app for you with your CNIC.', { signerAppOnly: true });
+    }
+  }
   req.signer = signer;
   next();
 }

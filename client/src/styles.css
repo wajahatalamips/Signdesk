@@ -320,6 +320,7 @@ textarea.input { resize: vertical; }
 .combo-list button { width: 100%; text-align: left; border: 0; background: transparent; padding: .45rem .5rem; border-radius: 6px; font: inherit; cursor: pointer; display: flex; flex-direction: column; gap: 1px; }
 .combo-list button.hi, .combo-list button:hover { background: #eef2ff; }
 .contact-tag { font-size: .75rem; opacity: .7; }
+.employee-signer { margin: .1rem 0 .4rem; line-height: 1.45; }
 
 /* Templates */
 .editor.wide-side { grid-template-columns: 380px 1fr; }

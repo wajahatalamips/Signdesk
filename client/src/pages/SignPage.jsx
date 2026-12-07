@@ -50,7 +50,8 @@ export default function SignPage() {
 
   const loadInfo = useCallback(async (accessCode = code) => {
     try {
-      const d = await api(`/sign/${token}`, { headers: accessCode ? { 'X-Access-Code': accessCode } : {} });
+      const app = openedFromApp() ? getAppSession() : null;
+      const d = await api(`/sign/${token}`, { headers: { ...(accessCode ? { 'X-Access-Code': accessCode } : {}), ...(app ? { 'X-Signer-App': app.token } : {}) } });
       if (accessCode) sessionStorage.setItem(`ac:${token}`, accessCode);
       setState({ phase: 'ready', info: d });
       // Fill in what the sender set, then what this signer saved on an earlier document.
@@ -72,7 +73,7 @@ export default function SignPage() {
       if (e.status === 401 && e.body?.details?.needsAccessCode) {
         sessionStorage.removeItem(`ac:${token}`);
         setState({ phase: 'code', error: accessCode ? e.message : '' });
-      } else setState({ phase: 'error', error: e.message });
+      } else setState({ phase: 'error', error: e.message, appOnly: !!e.body?.details?.signerAppOnly });
     }
   }, [token, code]);
 
@@ -103,7 +104,7 @@ export default function SignPage() {
 
   if (state.phase === 'loading') return <div className="center-page"><div className="spinner" /></div>;
   if (state.phase === 'error') {
-    return <SimpleCard appName={appName} title="Link not available" body={state.error} />;
+    return <SimpleCard appName={appName} title={state.appOnly ? 'Sign in the SignDesk Signer app' : 'Link not available'} body={state.error} />;
   }
   if (state.phase === 'code') {
     return (
