@@ -18,12 +18,15 @@ const cnic = z.string().trim()
   .refine((v) => /^\d{13}$/.test(v), 'CNIC must be 13 digits, e.g. 12345-1234567-1')
   .transform((v) => `${v.slice(0, 5)}-${v.slice(5, 12)}-${v.slice(12)}`);
 
+const statusSchema = z.enum(['active', 'inactive']).default('active');
+
 const employeeSchema = z.object({
   employeeCode: z.string().trim().min(1, 'Employee code is required').max(40),
   fullName: z.string().trim().min(1, 'Full name is required').max(120),
   fatherName: z.string().trim().max(120).optional().nullable().transform((v) => v || null),
   cnic,
   email: z.union([z.literal(''), z.string().trim().toLowerCase().email('Enter a valid email').max(254)]).optional().nullable().transform((v) => v || null),
+  status: statusSchema.optional(),
 });
 
 export const publicEmployee = (e, documents = []) => ({
@@ -34,6 +37,7 @@ export const publicEmployee = (e, documents = []) => ({
   fatherName: e.father_name,
   cnic: e.cnic,
   email: e.email,
+  status: e.status === 'inactive' ? 'inactive' : 'active',
   // Locked for a while after repeated wrong access codes in the signer app.
   appLockedUntil: e.locked_until && new Date(e.locked_until) > new Date() ? e.locked_until : null,
   createdAt: e.created_at,
@@ -65,13 +69,17 @@ const uniqueError = (e) => {
 
 employeesRouter.get('/', async (req, res) => {
   const q = String(req.query.q || '').trim();
+  // Default to active; pass status=inactive or status=all to change the filter.
+  const statusFilter = String(req.query.status || 'active').toLowerCase();
+  const status = ['active', 'inactive', 'all'].includes(statusFilter) ? statusFilter : 'active';
   const { rows } = await query(
     `SELECT * FROM employees
-      WHERE $1 = '' OR employee_code ILIKE '%' || $1 || '%' OR full_name ILIKE '%' || $1 || '%'
-         OR father_name ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%' OR replace(cnic, '-', '') LIKE '%' || replace($1, '-', '') || '%'
-      ORDER BY number`, [q]);
+      WHERE ($2 = 'all' OR status = $2)
+        AND ($1 = '' OR employee_code ILIKE '%' || $1 || '%' OR full_name ILIKE '%' || $1 || '%'
+         OR father_name ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%' OR replace(cnic, '-', '') LIKE '%' || replace($1, '-', '') || '%')
+      ORDER BY number`, [q, status]);
   const docs = await documentsFor(rows.map((r) => r.id));
-  res.json({ employees: rows.map((e) => publicEmployee(e, docs.get(e.id) || [])) });
+  res.json({ employees: rows.map((e) => publicEmployee(e, docs.get(e.id) || [])), status });
 });
 
 /** Pull employees from FlowHCM and upsert into the local employees table. */
@@ -95,12 +103,13 @@ employeesRouter.get('/:id', async (req, res) => {
 
 employeesRouter.post('/', requirePermission('employees.manage'), async (req, res) => {
   const b = parse(employeeSchema, req.body);
+  const status = b.status || 'active';
   let row;
   try {
     ({ rows: [row] } = await query(
-      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, req.user.id]));
+      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status, req.user.id]));
   } catch (e) { throw uniqueError(e); }
   await logActivity({ user: req.user, action: 'Employee added', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   res.status(201).json({ employee: publicEmployee(row) });
@@ -108,11 +117,12 @@ employeesRouter.post('/', requirePermission('employees.manage'), async (req, res
 
 employeesRouter.patch('/:id', requirePermission('employees.manage'), async (req, res) => {
   const b = parse(employeeSchema, req.body);
+  const status = b.status || 'active';
   let row;
   try {
     ({ rows: [row] } = await query(
-      `UPDATE employees SET employee_code = $2, full_name = $3, father_name = $4, cnic = $5, email = $6, updated_at = now()
-        WHERE id = $1 RETURNING *`, [parse(uuid, req.params.id), b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email]));
+      `UPDATE employees SET employee_code = $2, full_name = $3, father_name = $4, cnic = $5, email = $6, status = $7, updated_at = now()
+        WHERE id = $1 RETURNING *`, [parse(uuid, req.params.id), b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status]));
   } catch (e) { throw uniqueError(e); }
   if (!row) throw notFound('Employee not found');
   await logActivity({ user: req.user, action: 'Employee updated', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });

@@ -102,6 +102,13 @@ async function fetchEmployees(authToken) {
   return nested.flat().filter((row) => row && typeof row === 'object');
 }
 
+/** Map FlowHCM IsUserActive (1/0) → active/inactive. */
+export function mapFlowhcmStatus(value) {
+  const n = Number(value);
+  if (n === 0) return 'inactive';
+  return 'active';
+}
+
 /** Map one FlowHCM row → employees columns. Skips invalid rows. */
 export function mapFlowhcmEmployee(row) {
   const employeeCode = String(row.EmployeeRefNo ?? '').trim();
@@ -111,8 +118,9 @@ export function mapFlowhcmEmployee(row) {
   const cnic = formatCnic(row.CnicNo);
   const emailRaw = String(row.Email || '').trim().toLowerCase();
   const email = emailRaw && emailRaw.includes('@') ? emailRaw : null;
+  const status = mapFlowhcmStatus(row.IsUserActive);
   if (!employeeCode || !fullName || !cnic) return null;
-  return { employeeCode, fullName, fatherName, cnic, email };
+  return { employeeCode, fullName, fatherName, cnic, email, status };
 }
 
 /**
@@ -142,16 +150,16 @@ export async function syncEmployeesFromFlowhcm({ createdBy } = {}) {
       if (existing[0]) {
         await query(
           `UPDATE employees
-              SET full_name = $2, father_name = $3, cnic = $4, email = $5, updated_at = now()
+              SET full_name = $2, father_name = $3, cnic = $4, email = $5, status = $6, updated_at = now()
             WHERE id = $1`,
-          [existing[0].id, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email],
+          [existing[0].id, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status],
         );
         result.updated += 1;
       } else {
         await query(
-          `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [mapped.employeeCode, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, createdBy || null],
+          `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [mapped.employeeCode, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status, createdBy || null],
         );
         result.created += 1;
       }

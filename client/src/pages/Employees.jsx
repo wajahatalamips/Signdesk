@@ -19,6 +19,7 @@ export default function Employees() {
   const nav = useNavigate();
   const [employees, setEmployees] = useState(null);
   const [q, setQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState('active'); // active | inactive
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [error, setError] = useState('');
@@ -33,14 +34,16 @@ export default function Employees() {
   const canUpload = manage && can('documents.create');
 
   const load = useCallback(() => {
-    api(`/employees?q=${encodeURIComponent(q)}`).then((d) => setEmployees(d.employees)).catch((e) => setError(e.message));
-  }, [q]);
+    api(`/employees?q=${encodeURIComponent(q)}&status=${encodeURIComponent(statusFilter)}`)
+      .then((d) => setEmployees(d.employees))
+      .catch((e) => setError(e.message));
+  }, [q, statusFilter]);
   useEffect(() => {
     const t = setTimeout(load, 250);
     return () => clearTimeout(t);
   }, [load]);
 
-  useEffect(() => { setPage(1); }, [q, pageSize]);
+  useEffect(() => { setPage(1); }, [q, pageSize, statusFilter]);
 
   const total = employees?.length ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize) || 1);
@@ -113,9 +116,13 @@ export default function Employees() {
       </div>
       <input ref={fileRef} type="file" accept="application/pdf" hidden onChange={(e) => upload(e.target.files?.[0])} />
       <div className="toolbar">
+        <div className="segmented" role="tablist" aria-label="Employee status">
+          <button type="button" className={statusFilter === 'active' ? 'active' : ''} onClick={() => setStatusFilter('active')}>Active</button>
+          <button type="button" className={statusFilter === 'inactive' ? 'active' : ''} onClick={() => setStatusFilter('inactive')}>Inactive</button>
+        </div>
         <input className="input search grow" placeholder="Search code, name, father name, CNIC or email" value={q} onChange={(e) => setQ(e.target.value)} />
         {employees && (
-          <span className="muted small nowrap">{total.toLocaleString()} employee{total === 1 ? '' : 's'}</span>
+          <span className="muted small nowrap">{total.toLocaleString()} {statusFilter} employee{total === 1 ? '' : 's'}</span>
         )}
       </div>
       {error && <div className="alert error">{error}</div>}
@@ -128,7 +135,7 @@ export default function Employees() {
             <table className="table employees">
               <thead>
                 <tr>
-                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Signed documents</th>
+                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Status</th><th>Signed documents</th>
                   {(manage || canUpload) && <th>Actions</th>}
                 </tr>
               </thead>
@@ -147,6 +154,11 @@ export default function Employees() {
                       <td>{e.fatherName || <span className="muted">—</span>}</td>
                       <td className="nowrap">{e.cnic}</td>
                       <td className="small">{e.email ? <a href={`mailto:${e.email}`}>{e.email}</a> : <span className="muted">—</span>}</td>
+                      <td className="small">
+                        {e.status === 'inactive'
+                          ? <span className="badge status-declined">Inactive</span>
+                          : <span className="badge status-completed">Active</span>}
+                      </td>
                       <td>
                         {signed.length ? (
                           <ul className="doc-links">
@@ -190,7 +202,15 @@ export default function Employees() {
                 })}
               </tbody>
             </table>
-            {employees.length === 0 && <div className="empty">{q ? 'No employees match.' : 'No employees yet.'}</div>}
+            {employees.length === 0 && (
+              <div className="empty">
+                {q
+                  ? `No ${statusFilter} employees match.`
+                  : statusFilter === 'inactive'
+                    ? 'No inactive employees.'
+                    : 'No active employees yet.'}
+              </div>
+            )}
           </div>
           {total > 0 && (
             <div className="pagination">
@@ -240,6 +260,7 @@ function EmployeeForm({ employee, onClose, onSaved }) {
     fatherName: employee.fatherName || '',
     cnic: employee.cnic || '',
     email: employee.email || '',
+    status: employee.status === 'inactive' ? 'inactive' : 'active',
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -267,7 +288,13 @@ function EmployeeForm({ employee, onClose, onSaved }) {
         <label className="field-label">Father name<input className="input" value={v.fatherName} onChange={set('fatherName')} maxLength={120} /></label>
         <label className="field-label">CNIC no.<input className="input" value={v.cnic} onChange={set('cnic')} required placeholder="12345-1234567-1" inputMode="numeric" pattern="\d{5}-\d{7}-\d" title="13 digits: 12345-1234567-1" /></label>
         <label className="field-label">Email (optional)<input className="input" type="email" value={v.email} onChange={set('email')} maxLength={254} /></label>
-        <p className="muted small">If given, it's used as the signer's email on this employee's agreements.</p>
+        <label className="field-label">Status
+          <select className="input" value={v.status} onChange={set('status')}>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
+          </select>
+        </label>
+        <p className="muted small">If given, it's used as the signer's email on this employee's agreements. FlowHCM sync sets status from IsUserActive.</p>
         {error && <div className="alert error">{error}</div>}
         <div className="modal-foot flush">
           <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
