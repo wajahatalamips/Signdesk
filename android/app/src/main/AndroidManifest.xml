@@ -5,7 +5,7 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
-    <!-- usesCleartextTraffic: allows http:// servers on the local network while testing. Use https in production. -->
+    <!-- usesCleartextTraffic: the app works with both http:// and https:// server addresses. Prefer https. -->
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

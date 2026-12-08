@@ -40,7 +40,8 @@ export function issueSession(res, user) {
   res.cookie(COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: config.isProd,
+    // Secure on https. Over plain http a Secure cookie is never stored, so sign-in would silently fail.
+    secure: res.req ? res.req.secure : config.isProd,
     maxAge: 7 * 24 * 3600 * 1000,
     path: '/',
   });
