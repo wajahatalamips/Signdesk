@@ -127,8 +127,10 @@ export function mapFlowhcmEmployee(row) {
   const emailRaw = String(row.Email || '').trim().toLowerCase();
   const email = emailRaw && emailRaw.includes('@') ? emailRaw : null;
   const status = mapFlowhcmStatus(row.IsUserActive);
+  const departmentName = String(row.DepartmentName || '').trim() || null;
+  const designationName = String(row.DesignationName || '').trim() || null;
   if (!employeeCode || !fullName || !cnic) return null;
-  return { employeeCode, fullName, fatherName, cnic, email, status };
+  return { employeeCode, fullName, fatherName, cnic, email, status, departmentName, designationName };
 }
 
 /**
@@ -158,16 +160,19 @@ export async function syncEmployeesFromFlowhcm({ createdBy } = {}) {
       if (existing[0]) {
         await query(
           `UPDATE employees
-              SET full_name = $2, father_name = $3, cnic = $4, email = $5, status = $6, updated_at = now()
+              SET full_name = $2, father_name = $3, cnic = $4, email = $5, status = $6,
+                  department_name = $7, designation_name = $8, updated_at = now()
             WHERE id = $1`,
-          [existing[0].id, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status],
+          [existing[0].id, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status,
+            mapped.departmentName, mapped.designationName],
         );
         result.updated += 1;
       } else {
         await query(
-          `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [mapped.employeeCode, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status, createdBy || null],
+          `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [mapped.employeeCode, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status,
+            mapped.departmentName, mapped.designationName, createdBy || null],
         );
         result.created += 1;
       }

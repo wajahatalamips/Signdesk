@@ -27,6 +27,8 @@ const employeeSchema = z.object({
   cnic,
   email: z.union([z.literal(''), z.string().trim().toLowerCase().email('Enter a valid email').max(254)]).optional().nullable().transform((v) => v || null),
   status: statusSchema.optional(),
+  departmentName: z.string().trim().max(200).optional().nullable().transform((v) => v || null),
+  designationName: z.string().trim().max(200).optional().nullable().transform((v) => v || null),
 });
 
 export const publicEmployee = (e, documents = []) => ({
@@ -37,6 +39,8 @@ export const publicEmployee = (e, documents = []) => ({
   fatherName: e.father_name,
   cnic: e.cnic,
   email: e.email,
+  departmentName: e.department_name,
+  designationName: e.designation_name,
   status: e.status === 'inactive' ? 'inactive' : 'active',
   // Locked for a while after repeated wrong access codes in the signer app.
   appLockedUntil: e.locked_until && new Date(e.locked_until) > new Date() ? e.locked_until : null,
@@ -84,7 +88,9 @@ employeesRouter.get('/', async (req, res) => {
     `SELECT * FROM employees
       WHERE ($2 = 'all' OR status = $2)
         AND ($1 = '' OR employee_code ILIKE '%' || $1 || '%' OR full_name ILIKE '%' || $1 || '%'
-         OR father_name ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%' OR replace(cnic, '-', '') LIKE '%' || replace($1, '-', '') || '%')
+         OR father_name ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%'
+         OR department_name ILIKE '%' || $1 || '%' OR designation_name ILIKE '%' || $1 || '%'
+         OR replace(cnic, '-', '') LIKE '%' || replace($1, '-', '') || '%')
       ORDER BY number`, [q, status]);
   const docs = await documentsFor(rows.map((r) => r.id));
   res.json({ employees: rows.map((e) => publicEmployee(e, docs.get(e.id) || [])), status });
@@ -115,9 +121,9 @@ employeesRouter.post('/', requirePermission('employees.manage'), async (req, res
   let row;
   try {
     ({ rows: [row] } = await query(
-      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status, req.user.id]));
+      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status, b.departmentName, b.designationName, req.user.id]));
   } catch (e) { throw uniqueError(e); }
   await logActivity({ user: req.user, action: 'Employee added', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   res.status(201).json({ employee: publicEmployee(row) });
@@ -129,8 +135,10 @@ employeesRouter.patch('/:id', requirePermission('employees.manage'), async (req,
   let row;
   try {
     ({ rows: [row] } = await query(
-      `UPDATE employees SET employee_code = $2, full_name = $3, father_name = $4, cnic = $5, email = $6, status = $7, updated_at = now()
-        WHERE id = $1 RETURNING *`, [parse(uuid, req.params.id), b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status]));
+      `UPDATE employees SET employee_code = $2, full_name = $3, father_name = $4, cnic = $5, email = $6, status = $7,
+              department_name = $8, designation_name = $9, updated_at = now()
+        WHERE id = $1 RETURNING *`, [parse(uuid, req.params.id), b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status,
+        b.departmentName, b.designationName]));
   } catch (e) { throw uniqueError(e); }
   if (!row) throw notFound('Employee not found');
   await logActivity({ user: req.user, action: 'Employee updated', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });

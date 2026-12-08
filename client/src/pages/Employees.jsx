@@ -120,7 +120,7 @@ export default function Employees() {
           <button type="button" className={statusFilter === 'active' ? 'active' : ''} onClick={() => setStatusFilter('active')}>Active</button>
           <button type="button" className={statusFilter === 'inactive' ? 'active' : ''} onClick={() => setStatusFilter('inactive')}>Inactive</button>
         </div>
-        <input className="input search grow" placeholder="Search code, name, father name, CNIC or email" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="input search grow" placeholder="Search code, name, department, designation, CNIC or email" value={q} onChange={(e) => setQ(e.target.value)} />
         {employees && (
           <span className="muted small nowrap">{total.toLocaleString()} {statusFilter} employee{total === 1 ? '' : 's'}</span>
         )}
@@ -135,7 +135,7 @@ export default function Employees() {
             <table className="table employees">
               <thead>
                 <tr>
-                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Status</th><th>Signed documents</th>
+                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Department</th><th>Designation</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Status</th><th>Signed documents</th>
                   {(manage || canUpload) && <th>Actions</th>}
                 </tr>
               </thead>
@@ -151,6 +151,8 @@ export default function Employees() {
                         {e.fullName}
                         {e.appLockedUntil && <div><span className="badge status-declined" title="Too many wrong access codes were entered for this CNIC in the signer app">App locked</span></div>}
                       </td>
+                      <td className="small">{e.departmentName || <span className="muted">—</span>}</td>
+                      <td className="small">{e.designationName || <span className="muted">—</span>}</td>
                       <td>{e.fatherName || <span className="muted">—</span>}</td>
                       <td className="nowrap">{e.cnic}</td>
                       <td className="small">{e.email ? <a href={`mailto:${e.email}`}>{e.email}</a> : <span className="muted">—</span>}</td>
@@ -260,6 +262,8 @@ function EmployeeForm({ employee, onClose, onSaved }) {
     fatherName: employee.fatherName || '',
     cnic: employee.cnic || '',
     email: employee.email || '',
+    departmentName: employee.departmentName || '',
+    designationName: employee.designationName || '',
     status: employee.status === 'inactive' ? 'inactive' : 'active',
   });
   const [busy, setBusy] = useState(false);
@@ -288,6 +292,8 @@ function EmployeeForm({ employee, onClose, onSaved }) {
         <label className="field-label">Father name<input className="input" value={v.fatherName} onChange={set('fatherName')} maxLength={120} /></label>
         <label className="field-label">CNIC no.<input className="input" value={v.cnic} onChange={set('cnic')} required placeholder="12345-1234567-1" inputMode="numeric" pattern="\d{5}-\d{7}-\d" title="13 digits: 12345-1234567-1" /></label>
         <label className="field-label">Email (optional)<input className="input" type="email" value={v.email} onChange={set('email')} maxLength={254} /></label>
+        <label className="field-label">Department<input className="input" value={v.departmentName} onChange={set('departmentName')} maxLength={200} /></label>
+        <label className="field-label">Designation<input className="input" value={v.designationName} onChange={set('designationName')} maxLength={200} /></label>
         <label className="field-label">Status
           <select className="input" value={v.status} onChange={set('status')}>
             <option value="active">Active</option>
