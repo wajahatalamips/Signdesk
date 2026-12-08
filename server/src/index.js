@@ -24,11 +24,8 @@ import { purgeBiometric } from './services/biometric.js';
 import { ensureSuperAdmin } from './auth.js';
 import { employeeLookupRouter } from './routes/employeeLookup.js';
 
-export function createApp() {
-  const app = express();
-  app.set('trust proxy', config.trustProxy);
-  app.disable('x-powered-by');
-  app.use(helmet({
+function helmetFor(https) {
+  return helmet({
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
@@ -42,10 +39,24 @@ export function createApp() {
         fontSrc: ["'self'", 'data:'],
         objectSrc: ["'none'"],
         frameAncestors: ["'none'"],
+        upgradeInsecureRequests: https ? [] : null,
       },
     },
+    strictTransportSecurity: https,
     crossOriginEmbedderPolicy: false,
-  }));
+  });
+}
+
+export function createApp() {
+  const app = express();
+  app.set('trust proxy', config.trustProxy);
+  app.disable('x-powered-by');
+  // The site may be reached over both http and https. Over http, `upgrade-insecure-requests` would make
+  // browsers (and the Signer app's WebView) fetch every script and API call over https and fail when
+  // https isn't there, and HSTS means nothing. So both are sent only on https requests.
+  const secureHeaders = helmetFor(true);
+  const plainHeaders = helmetFor(false);
+  app.use((req, res, next) => (req.secure ? secureHeaders : plainHeaders)(req, res, next));
   app.use(cookieParser());
   app.use(express.json({
     limit: '12mb', // signing payloads carry PNG images

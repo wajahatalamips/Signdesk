@@ -174,9 +174,51 @@ public class MainActivity extends Activity {
     private boolean isOurs(Uri uri) {
         if (server == null || server.isEmpty() || uri == null) return false;
         Uri base = Uri.parse(server);
-        return base.getScheme() != null && base.getScheme().equalsIgnoreCase(uri.getScheme())
+        // http and https of the same host both count, so the app keeps working when the server
+        // redirects one to the other (e.g. http://ehr.example.com → https://ehr.example.com).
+        return isWeb(base.getScheme()) && isWeb(uri.getScheme())
                 && base.getHost() != null && base.getHost().equalsIgnoreCase(uri.getHost())
-                && base.getPort() == uri.getPort();
+                && port(base) == port(uri);
+    }
+
+    private static boolean isWeb(String scheme) {
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    /** The port, with each scheme's default port (80 / 443) counted as "no port". */
+    private static int port(Uri u) {
+        int p = u.getPort();
+        if (p == 80 && "http".equalsIgnoreCase(u.getScheme())) return -1;
+        if (p == 443 && "https".equalsIgnoreCase(u.getScheme())) return -1;
+        return p;
+    }
+
+    /**
+     * For an address typed without http:// or https://: use https if the server answers there,
+     * otherwise http. Runs on the io thread; answers on the main thread.
+     */
+    private void pickScheme(String hostAndPath, java.util.function.Consumer<String> done) {
+        io.execute(() -> {
+            String chosen = "http://" + hostAndPath;
+            if (answers("https://" + hostAndPath)) chosen = "https://" + hostAndPath;
+            String result = chosen;
+            handler.post(() -> done.accept(result));
+        });
+    }
+
+    private static boolean answers(String base) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(base + "/api/health").openConnection();
+            c.setConnectTimeout(5_000);
+            c.setReadTimeout(5_000);
+            c.setInstanceFollowRedirects(false);
+            return c.getResponseCode() > 0;
+        } catch (IOException e) {
+            return false;               // no https listener, certificate not trusted, timeout…
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
 
     /** Ask for the server address (first start, a failed load, or "Server settings"). */
@@ -187,7 +229,7 @@ public class MainActivity extends Activity {
         box.setPadding(pad, pad / 2, pad, 0);
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        input.setHint("https://sign.yourcompany.com");
+        input.setHint("sign.yourcompany.com, https://… or http://…");
         input.setText(server == null ? "" : server);
         input.setSingleLine(true);
         box.addView(input);
@@ -203,18 +245,35 @@ public class MainActivity extends Activity {
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String url = input.getText().toString().trim();
             while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
-            if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://" + url;
-            Uri u = Uri.parse(url);
+            String lower = url.toLowerCase(java.util.Locale.ROOT);
+            boolean hasScheme = lower.startsWith("http://") || lower.startsWith("https://");
+            Uri u = Uri.parse(hasScheme ? url : "https://" + url);
             if (u.getHost() == null || u.getHost().isEmpty()) {
-                input.setError("Enter an address like https://sign.yourcompany.com");
+                input.setError("Enter an address like https://sign.yourcompany.com or http://sign.yourcompany.com");
                 return;
             }
-            server = url;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_SERVER, server).apply();
-            dialog.dismiss();
-            openHome();
+            if (hasScheme) {
+                useServer(url);
+                dialog.dismiss();
+                return;
+            }
+            // No http:// or https:// typed: try https, fall back to http.
+            input.setEnabled(false);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            dialog.setMessage("Checking " + u.getHost() + "…");
+            pickScheme(url, chosen -> {
+                if (!dialog.isShowing()) return;
+                useServer(chosen);
+                dialog.dismiss();
+            });
         }));
         dialog.show();
+    }
+
+    private void useServer(String url) {
+        server = url;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_SERVER, server).apply();
+        openHome();
     }
 
     private static String userAgent() {
