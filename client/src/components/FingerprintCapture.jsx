@@ -16,10 +16,10 @@ const CAPTURE_SECONDS = 30;
  *
  * live = { token, headers, fieldId, consentText } — the signing link's token and headers.
  */
-export default function FingerprintCapture({ onDone, onClose, finger = false, live = null, scannerOnly = false }) {
+export default function FingerprintCapture({ onDone, onClose, finger = false, digit: digitHint, live = null, scannerOnly = false }) {
   // Thumbprint and Fingerprint fields capture the same way; only the wording differs.
   const print = finger ? 'fingerprint' : 'thumbprint';
-  const digit = finger ? 'finger' : 'thumb';
+  const digit = digitHint || (finger ? 'finger' : 'thumb');
   const drivers = scannerOnly ? ['connector'] : ENABLED_DRIVERS.filter((d) => d !== 'connector' || live);
   const saved = localStorage.getItem(STORAGE_KEY);
   const initial = drivers.includes(saved) ? saved : drivers.includes(DEFAULT_DRIVER) ? DEFAULT_DRIVER : drivers[0];

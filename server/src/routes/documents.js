@@ -78,8 +78,8 @@ const publicRecipient = (r, { includeLink = true } = {}) => ({
   employee: r.employee_id ? { id: r.employee_id, code: r.employee_code ?? null, name: r.employee_name ?? null } : null,
   // Signs only in the SignDesk Signer app: there is no link to share.
   signerAppOnly: !!r.signer_app_only,
-  // Signing links let the holder sign as that person, so only the owner gets them.
-  link: includeLink && !r.signer_app_only ? signingLink(r.token) : null,
+  // Signing links let the holder sign as that person, so only the owner gets them (including employee signers).
+  link: includeLink ? signingLink(r.token) : null,
   viewedAt: r.viewed_at,
   signedAt: r.signed_at,
   declineReason: r.decline_reason,

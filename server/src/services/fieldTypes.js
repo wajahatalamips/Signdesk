@@ -15,8 +15,16 @@ export const EMPLOYEE_FIELDS = {
   EMAIL: (e) => e.email,
 };
 export const EMPLOYEE_FIELD_TYPES = Object.keys(EMPLOYEE_FIELDS);
-export const IMAGE_FIELD_TYPES = ['SIGNATURE', 'INITIALS', 'THUMBPRINT', 'FINGERPRINT'];
-export const PRINT_FIELD_TYPES = ['THUMBPRINT', 'FINGERPRINT'];
+export const IMAGE_FIELD_TYPES = ['SIGNATURE', 'INITIALS', 'THUMBPRINT', 'FINGERPRINT', 'LEFT_THUMBPRINT', 'RIGHT_THUMBPRINT'];
+export const PRINT_FIELD_TYPES = ['THUMBPRINT', 'FINGERPRINT', 'LEFT_THUMBPRINT', 'RIGHT_THUMBPRINT'];
+
+const PRINT_LABELS = {
+  THUMBPRINT: 'Thumbprint',
+  FINGERPRINT: 'Fingerprint',
+  LEFT_THUMBPRINT: 'Left thumbprint',
+  RIGHT_THUMBPRINT: 'Right thumbprint',
+};
+export const printFieldLabel = (type) => PRINT_LABELS[type] || 'Thumbprint';
 export const TEXT_FIELD_TYPES = ['NAME', 'DATE', 'TEXT', ...EMPLOYEE_FIELD_TYPES];
 export const FIELD_TYPES = [...IMAGE_FIELD_TYPES, 'DATE', 'NAME', 'TEXT', 'CHECKBOX', ...EMPLOYEE_FIELD_TYPES];
 

@@ -12,7 +12,8 @@ import { CONSENT_TEXT, decrypt, newToken, sha256 } from '../services/biometric.j
 import { loadRecipients, loadFields, publicField, finalizeIfComplete } from '../services/documents.js';
 import { contactForSigner, loadSavedValues, saveSignerValues, deleteFiles } from '../services/savedValues.js';
 import { findSignerSession, normalizeCnic } from './signerApp.js';
-import { EMPLOYEE_FIELD_TYPES, PRINT_FIELD_TYPES, employeeValue } from '../services/fieldTypes.js';
+import { EMPLOYEE_FIELD_TYPES, PRINT_FIELD_TYPES, employeeValue, printFieldLabel } from '../services/fieldTypes.js';
+import { loadsForSigning, upsertFromSigning, deleteStoredFiles } from '../services/employeeBiometrics.js';
 
 // Public routes, authorised only by the random token in the signing link
 // (plus the optional access code set by the sender).
@@ -40,13 +41,6 @@ async function loadSigner(req, res, next) {
     if (!code) throw new HttpError(401, 'Access code required', { needsAccessCode: true });
     if (!(await bcrypt.compare(code, signer.access_code_hash))) {
       throw new HttpError(401, 'Incorrect access code', { needsAccessCode: true });
-    }
-  }
-  // An employee picked as a signer signs only in the SignDesk Signer app, unlocked for that employee.
-  if (signer.signer_app_only) {
-    const session = await findSignerSession(String(req.get('x-signer-app') || ''));
-    if (!session || session.id !== signer.employee_id) {
-      throw new HttpError(403, 'This document is signed in the SignDesk Signer app. Ask a staff member to unlock the app for you with your CNIC.', { signerAppOnly: true });
     }
   }
   req.signer = signer;
@@ -106,6 +100,8 @@ signRouter.get('/:token', codeLimiter, loadSigner, async (req, res) => {
   }
   const { recipients, waitingFor } = await signingState(s);
   const fields = (await loadFields(s.document_id)).filter((f) => f.recipient_id === s.id);
+  const emp = await employeeForSigner(s);
+  const employeePrints = emp ? await loadsForSigning(emp.id, fields.map((f) => f.type)) : {};
   const canSign = s.doc_status === 'SENT' && ['PENDING', 'VIEWED'].includes(s.status) && waitingFor.length === 0;
   // Details this signer saved on an earlier document from the same sender fill in automatically.
   const contactId = canSign ? await contactForSigner({ query }, s, s.doc_owner_id) : null;
@@ -117,6 +113,7 @@ signRouter.get('/:token', codeLimiter, loadSigner, async (req, res) => {
     fields: fields.map(publicField),
     // Employee fields filled in from the signer's employee record; the signer can't change these.
     employeeValues: await employeeValues(s, fields),
+    employeePrints,
     canSign,
     waitingFor,
     // Details can be saved for signers with an email or a contact; thumbprints never are.
@@ -188,15 +185,39 @@ async function ownSession(s, id) {
   return bs;
 }
 
-/** A captured, unexpired session for this signer, field and document version. */
-async function usableCapture(s, f, id) {
-  const bs = await ownSession(s, id);
-  if (bs.field_id !== f.id) throw badRequest('That capture belongs to a different field');
-  if (bs.document_sha256 !== s.original_sha256) throw conflict('The document changed after the fingerprint was captured. Capture it again.');
+/** A captured, unexpired session for this signer and document version. */
+function assertCaptureReady(s, bs) {
+  if (bs.document_sha256 !== s.original_sha256) {
+    throw conflict('The document changed after the fingerprint was captured. Capture it again.');
+  }
   if (bs.status !== 'CAPTURED' || !bs.image_enc || new Date(bs.expires_at) <= new Date()) {
     throw conflict('A fingerprint capture was already used or has expired. Capture it again.');
   }
-  return bs;
+}
+
+/** Load scanner capture once; reuse the same image for every field of that type on this document. */
+async function resolveScannerCapture(s, f, sessionId, cache, captures) {
+  const hit = cache.get(sessionId);
+  if (hit) {
+    if (hit.type !== f.type) {
+      throw badRequest(`That capture is for ${printFieldLabel(hit.type).toLowerCase()}, not ${printFieldLabel(f.type).toLowerCase()}`);
+    }
+    return hit;
+  }
+  const bs = await ownSession(s, sessionId);
+  const { rows: [sf] } = await query('SELECT type FROM fields WHERE id = $1', [bs.field_id]);
+  if (!sf || sf.type !== f.type) throw badRequest('That capture belongs to a different field type');
+  assertCaptureReady(s, bs);
+  const image = decrypt(bs.image_enc);
+  const meta = {
+    method: 'scanner', device: bs.device_model, serial: bs.device_serial, connectorId: bs.connector_id,
+    imageSha256: bs.image_sha256, width: bs.image_width, height: bs.image_height,
+    capturedAt: bs.captured_at, consentAt: bs.consent_at, biometricSessionId: bs.id,
+  };
+  const entry = { image, meta, type: f.type };
+  cache.set(sessionId, entry);
+  captures.push({ fieldId: bs.field_id, sessionId: bs.id });
+  return entry;
 }
 
 const publicSession = (bs) => ({
@@ -274,6 +295,7 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
   const fields = (await loadFields(s.document_id)).filter((f) => f.recipient_id === s.id);
   const fromEmployee = await employeeValues(s, fields);
   const captures = [];   // scanner captures used by this submission, consumed in the transaction
+  const scannerCache = new Map(); // session id → one decrypted capture reused across duplicate print fields
   const signDate = new Date().toISOString().slice(0, 10);
   const updates = [];
   for (const f of fields) {
@@ -286,25 +308,21 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
       case 'INITIALS':
       case 'THUMBPRINT':
       case 'FINGERPRINT':
+      case 'LEFT_THUMBPRINT':
+      case 'RIGHT_THUMBPRINT':
         if (v.biometricSessionId) {
-          // A live capture: the server's copy is used, never an image sent by the browser.
-          const bs = await usableCapture(s, f, v.biometricSessionId);
-          image = decrypt(bs.image_enc);
-          meta = {
-            method: 'scanner', device: bs.device_model, serial: bs.device_serial, connectorId: bs.connector_id,
-            imageSha256: bs.image_sha256, width: bs.image_width, height: bs.image_height,
-            capturedAt: bs.captured_at, consentAt: bs.consent_at, biometricSessionId: bs.id,
-          };
-          captures.push({ fieldId: f.id, sessionId: bs.id });
+          ({ image, meta } = await resolveScannerCapture(s, f, v.biometricSessionId, scannerCache, captures));
         } else {
-          if (f.capture_policy === 'scanner' && v.image) throw badRequest(`This ${f.type.toLowerCase()} must be captured with the fingerprint scanner`);
+          if (f.capture_policy === 'scanner' && v.image) {
+            throw badRequest(`This ${printFieldLabel(f.type).toLowerCase()} must be captured with the fingerprint scanner`);
+          }
           if (v.image) image = decodePng(v.image);
           if (v.meta) meta = v.meta;
         }
         if (f.required && !image) {
           throw badRequest(f.capture_policy === 'scanner'
-            ? `Capture the ${f.type.toLowerCase()} with the fingerprint scanner`
-            : `Please complete the ${f.type.toLowerCase()} field`);
+            ? `Capture the ${printFieldLabel(f.type).toLowerCase()} with the fingerprint scanner`
+            : `Please complete the ${printFieldLabel(f.type).toLowerCase()} field`);
         }
         break;
       case 'DATE':
@@ -344,7 +362,9 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
 
   const signerApp = await signerAppDetails(req, s);
   const thumbprints = saved.filter((u) => PRINT_FIELD_TYPES.includes(u.f.type) && u.file).map((u) => ({ type: u.f.type, ...(u.meta ?? {}) }));
+  const emp = await employeeForSigner(s);
   let savedDetails;
+  let employeeBioOldFiles = [];
   try {
     savedDetails = await tx(async (c) => {
     // Re-check status inside the transaction to avoid double submission.
@@ -366,7 +386,7 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
     for (const u of saved) {
       await c.query(
         'UPDATE fields SET value_text = $2, value_file = $3, value_meta = $4, filled_at = now(), biometric_session_id = $5 WHERE id = $1',
-        [u.f.id, u.text, u.file, u.meta, sessionFor.get(u.f.id) ?? null],
+        [u.f.id, u.text, u.file, u.meta, u.meta?.biometricSessionId ?? sessionFor.get(u.f.id) ?? null],
       );
     }
     await logEvent({
@@ -381,6 +401,9 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
         signerApp,
       },
     }, c);
+    if (emp?.id) {
+      employeeBioOldFiles = await upsertFromSigning(c, emp.id, { documentId: s.document_id, updates: saved });
+    }
     if (body.saveDetails === 'none') return null;
     const contactId = await contactForSigner(c, s, s.doc_owner_id, { create: true });
     if (!contactId) return null;
@@ -392,6 +415,7 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
     throw e;
   }
   if (savedDetails?.oldFiles.length) await deleteFiles(savedDetails.oldFiles);
+  if (employeeBioOldFiles.length) await deleteStoredFiles(employeeBioOldFiles);
 
   let completed = false;
   try {

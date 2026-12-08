@@ -117,20 +117,16 @@ test('employees as signers: picked in the editor and templates, sign only in the
   rec = r.body.recipients[0];
   assert.equal(rec.signerAppOnly, true);
 
-  // Send: no link to share for this signer.
+  // Send: employee signers get a browser signing link as well as the Signer app.
   r = await call(`/api/documents/${docId}/send`, { method: 'POST', cookie: sender.cookie, body: {} });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   r = await call(`/api/documents/${docId}`, { cookie: sender.cookie });
-  assert.equal(r.body.recipients[0].link, null);
+  assert.ok(r.body.recipients[0].link);
   assert.equal(r.body.recipients[0].signerAppOnly, true);
 
-  // The link on its own (or with a different employee's app session) doesn't open the document.
   const token = await tokenOf(rec.id);
   r = await call(`/api/sign/${token}`);
-  assert.equal(r.status, 403);
-  assert.equal(r.body.details?.signerAppOnly, true, JSON.stringify(r.body));
-  assert.equal((await call(`/api/sign/${token}/file`)).status, 403);
-  assert.equal((await call(`/api/sign/${token}/decline`, { method: 'POST', body: { reason: 'no' } })).status, 403);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
 
   const mcode = `E${String(stamp).slice(-7)}`;
   assert.equal((await call(`/api/admin/users/${manager.id}/access-code`, { method: 'PUT', cookie: admin.cookie, body: { accessCode: mcode } })).status, 200);
@@ -140,7 +136,6 @@ test('employees as signers: picked in the editor and templates, sign only in the
     return x.body.token;
   };
   const tokenB = await login(cnicB);
-  assert.equal((await call(`/api/sign/${token}`, { headers: { 'x-signer-app': tokenB } })).status, 403, "another employee's session");
 
   // In the Signer app, unlocked for employee A: listed, opens, employee fields filled, signs.
   const tokenA = await login(cnicA);
@@ -212,12 +207,12 @@ test('employees as signers: picked in the editor and templates, sign only in the
   assert.equal(sEmp.name, 'Usman Tariq');
   assert.equal(sEmp.email, null);
   assert.equal(sEmp.signerAppOnly, true);
-  assert.equal(sEmp.link, null);
+  assert.ok(sEmp.link);
   assert.ok(sWit.link);
   const recs = (await pool.query('SELECT name, employee_id, signer_app_only, access_code_hash, token FROM recipients WHERE document_id = $1 ORDER BY sort_order', [r.body.document.id])).rows;
   assert.equal(recs[0].employee_id, empB.id);
   assert.equal(recs[0].access_code_hash, null);
-  assert.equal((await call(`/api/sign/${recs[0].token}`)).status, 403);
+  assert.equal((await call(`/api/sign/${recs[0].token}`)).status, 200);
   assert.equal((await call(`/api/sign/${recs[0].token}`, { headers: { 'x-signer-app': tokenB } })).status, 200);
   assert.equal((await call(`/api/sign/${recs[1].token}`)).status, 200, 'witness link works as before');
 });

@@ -3,6 +3,8 @@ export const FIELD_TYPES = {
   SIGNATURE: { label: 'Signature', icon: '✍', w: 170, h: 48 },
   INITIALS: { label: 'Initials', icon: 'AB', w: 70, h: 40 },
   THUMBPRINT: { label: 'Thumbprint', icon: '◉', w: 62, h: 78 },
+  LEFT_THUMBPRINT: { label: 'Left thumbprint', icon: '◉L', w: 62, h: 78, digit: 'left thumb' },
+  RIGHT_THUMBPRINT: { label: 'Right thumbprint', icon: '◉R', w: 62, h: 78, digit: 'right thumb' },
   FINGERPRINT: { label: 'Fingerprint', icon: '◎', w: 62, h: 78 },
   NAME: { label: 'Full name', icon: 'Aa', w: 160, h: 22 },
   DATE: { label: 'Date signed', icon: '📅', w: 100, h: 22 },
@@ -19,7 +21,8 @@ export const FIELD_TYPES = {
 
 export const EMPLOYEE_FIELD_TYPES = Object.keys(FIELD_TYPES).filter((k) => FIELD_TYPES[k].group === 'employee');
 export const isEmployeeField = (t) => FIELD_TYPES[t]?.group === 'employee';
-export const isPrintField = (t) => t === 'THUMBPRINT' || t === 'FINGERPRINT';
+export const PRINT_FIELD_TYPES = ['THUMBPRINT', 'LEFT_THUMBPRINT', 'RIGHT_THUMBPRINT', 'FINGERPRINT'];
+export const isPrintField = (t) => PRINT_FIELD_TYPES.includes(t);
 
 export const RECIPIENT_COLORS = ['#2563eb', '#db2777', '#16a34a', '#ea580c', '#7c3aed', '#0891b2', '#ca8a04', '#dc2626'];
 

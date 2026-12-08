@@ -405,7 +405,7 @@ async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title
     signers: pairs.map(({ role, signer }) => ({
       role: role.name, name: signer.name, email: signer.email || null,
       signerAppOnly: recipientByRole.get(role.id).signer_app_only,
-      link: recipientByRole.get(role.id).signer_app_only ? null : signingLink(recipientByRole.get(role.id).token),
+      link: signingLink(recipientByRole.get(role.id).token),
     })),
   };
 }

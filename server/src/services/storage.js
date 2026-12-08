@@ -7,7 +7,7 @@ import { config } from '../config.js';
 // user input never becomes part of a path.
 
 export async function ensureStorage() {
-  for (const sub of ['documents', 'images', 'keys', 'templates']) {
+  for (const sub of ['documents', 'images', 'images/employee-biometrics', 'keys', 'templates']) {
     await fs.mkdir(path.join(config.storageDir, sub), { recursive: true });
   }
 }
@@ -20,7 +20,9 @@ function resolveSafe(rel) {
 
 export async function saveFile(sub, ext, buffer) {
   const rel = path.posix.join(sub, `${crypto.randomUUID()}.${ext}`);
-  await fs.writeFile(resolveSafe(rel), buffer);
+  const full = resolveSafe(rel);
+  await fs.mkdir(path.dirname(full), { recursive: true });
+  await fs.writeFile(full, buffer);
   return rel;
 }
 

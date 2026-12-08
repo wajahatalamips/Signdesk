@@ -4,7 +4,19 @@ import { api } from '../api.js';
 import { useAuth } from '../auth.jsx';
 import Modal from '../components/Modal.jsx';
 import { StatusBadge } from '../components/Layout.jsx';
-import { STATUS_LABEL } from '../fields.js';
+import { STATUS_LABEL, FIELD_TYPES, PRINT_FIELD_TYPES } from '../fields.js';
+
+const BIO_TABLE_SLOTS = [
+  { code: 'LT', kind: 'LEFT_THUMBPRINT', label: 'Left thumbprint' },
+  { code: 'RT', kind: 'RIGHT_THUMBPRINT', label: 'Right thumbprint' },
+  { code: 'FP', kind: 'FINGERPRINT', label: 'Fingerprint' },
+];
+
+function biometricsLine(bio) {
+  if (!bio) return null;
+  const parts = PRINT_FIELD_TYPES.filter((k) => bio[k]).map((k) => FIELD_TYPES[k].label);
+  return parts.length ? parts.join(', ') : null;
+}
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
@@ -28,6 +40,7 @@ export default function Employees() {
   const [removing, setRemoving] = useState(null);
   const [uploadingFor, setUploadingFor] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [viewBio, setViewBio] = useState(null); // { employee, code, title }
   const fileRef = useRef(null);
   const target = useRef(null);
   const manage = can('employees.manage');
@@ -135,7 +148,7 @@ export default function Employees() {
             <table className="table employees">
               <thead>
                 <tr>
-                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Department</th><th>Designation</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Status</th><th>Signed documents</th>
+                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Department</th><th>Designation</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Status</th><th>Fingerprints</th><th>Signed documents</th>
                   {(manage || canUpload) && <th>Actions</th>}
                 </tr>
               </thead>
@@ -160,6 +173,9 @@ export default function Employees() {
                         {e.status === 'inactive'
                           ? <span className="badge status-declined">Inactive</span>
                           : <span className="badge status-completed">Active</span>}
+                      </td>
+                      <td className="bio-slots-cell">
+                        <EmployeeBioSlots employee={e} onView={setViewBio} />
                       </td>
                       <td>
                         {signed.length ? (
@@ -237,6 +253,16 @@ export default function Employees() {
         </div>
       )}
       {editing && <EmployeeForm employee={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load(); }} />}
+      {viewBio && (
+        <Modal title={`${viewBio.title} — ${viewBio.employee.fullName}`} onClose={() => setViewBio(null)} footer={(
+          <button type="button" className="btn primary" onClick={() => setViewBio(null)}>Close</button>
+        )}>
+          <p className="muted small">{viewBio.employee.employeeCode} · {viewBio.title}</p>
+          <div className="bio-preview">
+            <AuthedBioImage employeeId={viewBio.employee.id} slot={viewBio.code} alt={viewBio.title} />
+          </div>
+        </Modal>
+      )}
       {removing && (
         <Modal title={`Delete ${removing.fullName}?`} onClose={() => setRemoving(null)} footer={(
           <>
@@ -252,6 +278,45 @@ export default function Employees() {
       )}
     </div>
   );
+}
+
+function EmployeeBioSlots({ employee, onView }) {
+  const bio = employee.biometrics || {};
+  const saved = BIO_TABLE_SLOTS.filter(({ kind }) => bio[kind]);
+  if (!saved.length) return <span className="muted small">—</span>;
+  return (
+    <div className="bio-slots" role="group" aria-label="Saved fingerprints">
+      {saved.map(({ code, kind, label }) => (
+        <button
+          key={code}
+          type="button"
+          className="bio-slot saved"
+          title={`View ${label}`}
+          onClick={() => onView({ employee, code, title: label, kind })}
+        >
+          {code}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function AuthedBioImage({ employeeId, slot, alt }) {
+  const [url, setUrl] = useState('');
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let blobUrl;
+    setFailed(false);
+    setUrl('');
+    api(`/employees/${employeeId}/biometrics/${slot}/image`, { raw: true })
+      .then((r) => r.blob())
+      .then((b) => { blobUrl = URL.createObjectURL(b); setUrl(blobUrl); })
+      .catch(() => setFailed(true));
+    return () => { if (blobUrl) URL.revokeObjectURL(blobUrl); };
+  }, [employeeId, slot]);
+  if (failed) return <div className="alert error small">Could not load this image.</div>;
+  if (!url) return <div className="center-block"><div className="spinner" /></div>;
+  return <img src={url} alt={alt} className="bio-preview-img" />;
 }
 
 function EmployeeForm({ employee, onClose, onSaved }) {
@@ -301,6 +366,11 @@ function EmployeeForm({ employee, onClose, onSaved }) {
           </select>
         </label>
         <p className="muted small">If given, it's used as the signer's email on this employee's agreements. FlowHCM sync sets status from IsUserActive.</p>
+        {!isNew && (
+          <p className="muted small">
+            Saved fingerprints: {biometricsLine(employee.biometrics) || 'None yet — captured on first agreement signing.'}
+          </p>
+        )}
         {error && <div className="alert error">{error}</div>}
         <div className="modal-foot flush">
           <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>

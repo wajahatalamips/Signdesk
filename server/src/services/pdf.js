@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { getSigningCert } from './certificate.js';
 import { readFile } from './storage.js';
-import { IMAGE_FIELD_TYPES, PRINT_FIELD_TYPES } from './fieldTypes.js';
+import { IMAGE_FIELD_TYPES, PRINT_FIELD_TYPES, printFieldLabel } from './fieldTypes.js';
 
 /** Validate an uploaded PDF and return its page count. Throws if not a readable PDF. */
 export async function inspectPdf(buffer) {
@@ -144,7 +144,7 @@ async function appendCertificate(pdfDoc, { document, recipients, fields, events 
       const m = thumb.value_meta;
       const how = m.method === 'scanner' ? 'captured live with scanner'
         : m.method === 'upload' ? 'uploaded image' : null;
-      text(`${thumb.type === 'FINGERPRINT' ? 'Fingerprint' : 'Thumbprint'}: ${[how, m.device, m.serial ? `serial ${m.serial}` : null, m.quality != null ? `quality ${m.quality}` : null].filter(Boolean).join(', ')}`, { size: 8, maxW: 300 });
+      text(`${printFieldLabel(thumb.type)}: ${[how, m.device, m.serial ? `serial ${m.serial}` : null, m.quality != null ? `quality ${m.quality}` : null].filter(Boolean).join(', ')}`, { size: 8, maxW: 300 });
     }
     let imgX = M + 320;
     for (const f of [sig, thumb].filter(Boolean)) {

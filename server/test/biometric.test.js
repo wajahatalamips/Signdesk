@@ -240,36 +240,29 @@ test('signing with captures: multiple fields and signers, version check, sealed 
   r = await submit(d.tokA, { [d.sigA.id]: { image: sig } });
   assert.equal(r.status, 400);
 
-  // A capture for one field can't fill another.
-  const s1 = await capture(d.fp1);
-  const s2 = await capture(d.fp2);
-  r = await submit(d.tokA, { [d.fp1.id]: { biometricSessionId: s2 }, [d.sigA.id]: { image: sig } });
-  assert.equal(r.status, 400);
-
   // Document version mismatch: the capture was taken for a different version of the document.
-  await pool.query(`UPDATE biometric_sessions SET document_sha256 = repeat('0', 64) WHERE id = $1`, [s1]);
-  r = await submit(d.tokA, { [d.fp1.id]: { biometricSessionId: s1 }, [d.sigA.id]: { image: sig } });
+  const sBad = await capture(d.fp1);
+  await pool.query(`UPDATE biometric_sessions SET document_sha256 = repeat('0', 64) WHERE id = $1`, [sBad]);
+  r = await submit(d.tokA, { [d.fp1.id]: { biometricSessionId: sBad }, [d.sigA.id]: { image: sig } });
   assert.equal(r.status, 409);
   assert.match(r.body.error, /changed/);
 
   // A capture that was already used (e.g. a duplicate submission) is refused.
   const used = await capture(d.fp1);
   await pool.query(`UPDATE biometric_sessions SET status = 'CONSUMED', consumed_at = now(), image_enc = NULL WHERE id = $1`, [used]);
-  r = await submit(d.tokA, { [d.fp1.id]: { biometricSessionId: used }, [d.fp2.id]: { biometricSessionId: s2 }, [d.sigA.id]: { image: sig } });
+  r = await submit(d.tokA, { [d.fp1.id]: { biometricSessionId: used }, [d.sigA.id]: { image: sig } });
   assert.equal(r.status, 409);
   assert.match(r.body.error, /already used or has expired/);
-  assert.equal((await pool.query('SELECT status FROM biometric_sessions WHERE id = $1', [s2])).rows[0].status, 'CAPTURED'); // nothing consumed
 
-  // Success with two fingerprint fields. The image sent by the browser is ignored for captures.
-  const s1b = await capture(d.fp1);
+  // Two FINGERPRINT fields share one live capture (same session on both). Browser image is ignored.
+  const sShared = await capture(d.fp2);
   r = await submit(d.tokA, {
-    [d.fp1.id]: { biometricSessionId: s1b, image: pngUrl(syntheticPrint(50, 50)) },
-    [d.fp2.id]: { biometricSessionId: s2 },
+    [d.fp1.id]: { biometricSessionId: sShared, image: pngUrl(syntheticPrint(50, 50)) },
+    [d.fp2.id]: { biometricSessionId: sShared },
     [d.sigA.id]: { image: sig },
   });
   assert.equal(r.status, 200, JSON.stringify(r.body));
-  const sessions = (await pool.query('SELECT id, status, image_enc FROM biometric_sessions WHERE id = ANY($1)', [[s1b, s2]])).rows;
-  assert.ok(sessions.every((x) => x.status === 'CONSUMED' && x.image_enc === null));
+  assert.equal((await pool.query('SELECT status, image_enc FROM biometric_sessions WHERE id = $1', [sShared])).rows[0].status, 'CONSUMED');
   const fields = (await pool.query('SELECT id, value_meta, biometric_session_id FROM fields WHERE id = ANY($1)', [[d.fp1.id, d.fp2.id]])).rows;
   for (const f of fields) {
     assert.equal(f.value_meta.method, 'scanner');

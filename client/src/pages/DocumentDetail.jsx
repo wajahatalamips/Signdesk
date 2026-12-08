@@ -162,7 +162,7 @@ export default function DocumentDetail() {
                   {r.hasAccessCode && <div className="muted small">🔒 Access code required</div>}
                   {r.employee && <div className="muted small">🪪 Employee{r.employee.code ? ` ${r.employee.code}` : ''}</div>}
                   {r.signerAppOnly && doc.status === 'SENT' && ['PENDING', 'VIEWED'].includes(r.status) && (
-                    <div className="muted small">Signs in the SignDesk Signer app: a staff member unlocks the app with the employee's CNIC and their own access code. There is no link to share.</div>
+                    <div className="muted small">Employee signer — they can use the link below in a browser (e.g. with the ZK9500 on a PC) or sign in the SignDesk Signer app after staff unlock.</div>
                   )}
                   {r.link && doc.status === 'SENT' && ['PENDING', 'VIEWED'].includes(r.status) && (
                     <div className="link-box">
@@ -216,7 +216,7 @@ export default function DocumentDetail() {
                   )}
                   {e.details?.thumbprints?.filter((t) => t.method === 'scanner').map((t) => (
                     <div key={t.biometricSessionId} className="small">
-                      {t.type === 'FINGERPRINT' ? 'Fingerprint' : 'Thumbprint'} captured live on {t.device}{t.serial ? ` (serial ${t.serial})` : ''}
+                      {(FIELD_TYPES[t.type]?.label || 'Thumbprint')} captured live on {t.device}{t.serial ? ` (serial ${t.serial})` : ''}
                     </div>
                   ))}
                   {e.details?.signerApp && (

@@ -63,6 +63,10 @@ export default function SignPage() {
         else if (f.defaultValue) initial[f.id] = { text: f.defaultValue };
         else if (saved?.image) { initial[f.id] = { image: saved.image, meta: { method: 'saved' } }; fromSaved += 1; }
         else if (saved?.text) { initial[f.id] = { text: saved.text }; fromSaved += 1; }
+        else if (isPrintField(f.type) && f.capturePolicy !== 'scanner' && d.employeePrints?.[f.type]?.image) {
+          initial[f.id] = { image: d.employeePrints[f.type].image, meta: d.employeePrints[f.type].meta };
+          fromSaved += 1;
+        }
         else if (f.type === 'NAME') initial[f.id] = { text: d.recipient.name };
         if (f.type === 'DATE') initial[f.id] = { text: today() };
       }
@@ -138,7 +142,7 @@ export default function SignPage() {
   const fields = info.fields;
   const isDone = (f) => {
     const v = values[f.id];
-    if (isImageField(f.type)) return !!v?.image;
+    if (isImageField(f.type)) return !!(v?.image || v?.biometricSessionId);
     if (f.type === 'CHECKBOX' || f.type === 'DATE') return true;
     return !!v?.text?.trim();
   };
@@ -190,7 +194,15 @@ export default function SignPage() {
       }
       setModal({ kind: f.type, field: f });
     }
-    else if (isPrintField(f.type)) setModal({ kind: 'PRINT', field: f });
+    else if (isPrintField(f.type)) {
+      const filled = fields.find((x) => x.type === f.type && (values[x.id]?.image || values[x.id]?.biometricSessionId));
+      if (filled && !values[f.id]?.image && !values[f.id]?.biometricSessionId) {
+        applyToSameType(f.type, values[filled.id]);
+        setNotice(`The same ${FIELD_TYPES[f.type].label.toLowerCase()} was added to every matching field on this document.`);
+        return;
+      }
+      setModal({ kind: 'PRINT', field: f });
+    }
     else if (f.type === 'CHECKBOX') setValue(f.id, { text: values[f.id]?.text === 'true' ? 'false' : 'true' });
   };
 
@@ -341,10 +353,15 @@ export default function SignPage() {
       {modal?.kind === 'PRINT' && (
         <FingerprintCapture
           finger={modal.field.type === 'FINGERPRINT'}
+          digit={FIELD_TYPES[modal.field.type]?.digit}
           scannerOnly={modal.field.capturePolicy === 'scanner'}
           live={{ token, headers, fieldId: modal.field.id, consentText: info.biometric?.consentText }}
           onClose={() => setModal(null)}
-          onDone={({ image, meta, biometricSessionId }) => { setValue(modal.field.id, { image, meta, biometricSessionId }); setModal(null); }}
+          onDone={({ image, meta, biometricSessionId }) => {
+            applyToSameType(modal.field.type, { image, meta, biometricSessionId });
+            setNotice(`Your ${FIELD_TYPES[modal.field.type].label.toLowerCase()} was added to every matching field on this document.`);
+            setModal(null);
+          }}
         />
       )}
       {modal?.kind === 'SAVE_DETAILS' && (

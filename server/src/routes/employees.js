@@ -2,9 +2,11 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { query } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
-import { parse, notFound, conflict } from '../http.js';
+import { parse, notFound, conflict, badRequest } from '../http.js';
+import { readFile } from '../services/storage.js';
 import { logActivity } from '../services/activity.js';
 import { flowhcmConfigured, syncEmployeesFromFlowhcm } from '../services/flowhcm.js';
+import { deleteStoredFiles, parseBiometricSlot, publicBiometricsSummary, summariesForEmployees } from '../services/employeeBiometrics.js';
 
 // The organisation's employee register, and the agreements sent to each employee.
 export const employeesRouter = Router();
@@ -31,7 +33,7 @@ const employeeSchema = z.object({
   designationName: z.string().trim().max(200).optional().nullable().transform((v) => v || null),
 });
 
-export const publicEmployee = (e, documents = []) => ({
+export const publicEmployee = (e, documents = [], biometrics = null) => ({
   id: e.id,
   number: e.number,
   employeeCode: e.employee_code,
@@ -47,6 +49,7 @@ export const publicEmployee = (e, documents = []) => ({
   createdAt: e.created_at,
   updatedAt: e.updated_at,
   documents,
+  biometrics: publicBiometricsSummary(biometrics),
 });
 
 /**
@@ -92,8 +95,10 @@ employeesRouter.get('/', async (req, res) => {
          OR department_name ILIKE '%' || $1 || '%' OR designation_name ILIKE '%' || $1 || '%'
          OR replace(cnic, '-', '') LIKE '%' || replace($1, '-', '') || '%')
       ORDER BY number`, [q, status]);
-  const docs = await documentsFor(rows.map((r) => r.id));
-  res.json({ employees: rows.map((e) => publicEmployee(e, docs.get(e.id) || [])), status });
+  const ids = rows.map((r) => r.id);
+  const docs = await documentsFor(ids);
+  const bios = await summariesForEmployees(ids);
+  res.json({ employees: rows.map((e) => publicEmployee(e, docs.get(e.id) || [], bios.get(e.id))), status });
 });
 
 /** Pull employees from FlowHCM and upsert into the local employees table. */
@@ -108,11 +113,29 @@ employeesRouter.post('/sync-flowhcm', requirePermission('employees.manage'), asy
   res.json({ ok: true, flowhcmConfigured: flowhcmConfigured(), ...summary });
 });
 
+/** Saved thumb/fingerprint PNG for an employee (slot: LT, RT, FP, or full kind name). */
+employeesRouter.get('/:id/biometrics/:slot/image', async (req, res) => {
+  const kind = parseBiometricSlot(req.params.slot);
+  if (!kind) throw badRequest('Unknown fingerprint slot. Use LT, RT, or FP.');
+  const employeeId = parse(uuid, req.params.id);
+  const { rows: [emp] } = await query('SELECT id FROM employees WHERE id = $1', [employeeId]);
+  if (!emp) throw notFound('Employee not found');
+  const { rows: [row] } = await query(
+    'SELECT value_file FROM employee_biometric_impressions WHERE employee_id = $1 AND kind = $2',
+    [employeeId, kind],
+  );
+  if (!row?.value_file) throw notFound('No saved impression for this slot');
+  res.set('Content-Type', 'image/png');
+  res.set('Cache-Control', 'private, no-store');
+  res.send(await readFile(row.value_file));
+});
+
 employeesRouter.get('/:id', async (req, res) => {
   const { rows } = await query('SELECT * FROM employees WHERE id = $1', [parse(uuid, req.params.id)]);
   if (!rows[0]) throw notFound('Employee not found');
   const docs = await documentsFor([rows[0].id]);
-  res.json({ employee: publicEmployee(rows[0], docs.get(rows[0].id) || []) });
+  const bios = await summariesForEmployees([rows[0].id]);
+  res.json({ employee: publicEmployee(rows[0], docs.get(rows[0].id) || [], bios.get(rows[0].id)) });
 });
 
 employeesRouter.post('/', requirePermission('employees.manage'), async (req, res) => {
@@ -143,7 +166,8 @@ employeesRouter.patch('/:id', requirePermission('employees.manage'), async (req,
   if (!row) throw notFound('Employee not found');
   await logActivity({ user: req.user, action: 'Employee updated', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   const docs = await documentsFor([row.id]);
-  res.json({ employee: publicEmployee(row, docs.get(row.id) || []) });
+  const bios = await summariesForEmployees([row.id]);
+  res.json({ employee: publicEmployee(row, docs.get(row.id) || [], bios.get(row.id)) });
 });
 
 /** Lift the signer-app lock that wrong access codes put on this employee's CNIC. */
@@ -153,13 +177,18 @@ employeesRouter.delete('/:id/app-lock', requirePermission('employees.manage'), a
   if (!row) throw notFound('Employee not found');
   await logActivity({ user: req.user, action: 'Signer app unlocked after wrong codes', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   const docs = await documentsFor([row.id]);
-  res.json({ employee: publicEmployee(row, docs.get(row.id) || []) });
+  const bios = await summariesForEmployees([row.id]);
+  res.json({ employee: publicEmployee(row, docs.get(row.id) || [], bios.get(row.id)) });
 });
 
 // Removes the employee record only; their agreements stay as ordinary documents.
 employeesRouter.delete('/:id', requirePermission('employees.manage'), async (req, res) => {
-  const { rows: [row] } = await query('DELETE FROM employees WHERE id = $1 RETURNING *', [parse(uuid, req.params.id)]);
+  const id = parse(uuid, req.params.id);
+  const { rows: bioRows } = await query('SELECT value_file FROM employee_biometric_impressions WHERE employee_id = $1', [id]);
+  const files = bioRows.map((r) => r.value_file).filter(Boolean);
+  const { rows: [row] } = await query('DELETE FROM employees WHERE id = $1 RETURNING *', [id]);
   if (!row) throw notFound('Employee not found');
+  await deleteStoredFiles(files);
   await logActivity({ user: req.user, action: 'Employee deleted', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   res.json({ ok: true });
 });

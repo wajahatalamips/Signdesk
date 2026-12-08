@@ -4,7 +4,8 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
-if (-not $dotnet) { $dotnet = Join-Path $env:LOCALAPPDATA 'Programs\dotnet\dotnet.exe' }
+if (-not $dotnet) { $dotnet = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
+if (-not (Test-Path $dotnet)) { $dotnet = Join-Path $env:LOCALAPPDATA 'Programs\dotnet\dotnet.exe' }
 $publish = Join-Path $PSScriptRoot 'publish'
 if (Test-Path $publish) { Remove-Item -Recurse -Force $publish }
 
