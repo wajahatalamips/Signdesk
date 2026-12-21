@@ -359,7 +359,7 @@ function matchSigners(roles, signers, where = '') {
  * Create one independent document from a template inside transaction `c`.
  * The PDF bytes are written to a new file first (`rel`), so the template file is never shared.
  */
-async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title, send, rel }) {
+async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title, send, rel, fieldValues = {} }) {
   const { rows } = await c.query(
     `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256, signing_order, template_id, template_title, team_id, type_id)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
@@ -385,10 +385,13 @@ async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title
     recipientByRole.set(role.id, r.rows[0]);
   }
   for (const f of fields) {
+    const manual = fieldValues?.[f.id]?.trim() || null;
+    const defaultValue = manual ?? f.default_value;
+    const locked = manual ? true : f.locked;
     await c.query(
       `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-      [doc.id, recipientByRole.get(f.role_id).id, f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked, f.capture_policy]);
+      [doc.id, recipientByRole.get(f.role_id).id, f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, defaultValue, locked, f.capture_policy]);
   }
   if (send) {
     await c.query(`UPDATE documents SET status = 'SENT', sent_at = now(), updated_at = now() WHERE id = $1`, [doc.id]);
@@ -422,6 +425,7 @@ templatesRouter.post('/:id/use', async (req, res) => {
     title: z.string().trim().max(200).optional(),
     send: z.boolean().default(true),
     signers: signersSchema,
+    fieldValues: z.record(z.string(), z.string().trim().max(500)).optional(),
   }), req.body);
   if (body.send && !can(req.user, 'documents.send')) throw forbidden("Your role can't send documents. Create a draft instead.");
   const [roles, fields] = await Promise.all([loadRoles(t.id), loadTemplateFields(t.id)]);
@@ -430,7 +434,7 @@ templatesRouter.post('/:id/use', async (req, res) => {
 
   const rel = await saveFile('documents', 'pdf', await readFile(t.file));
   const result = await tx((c) => createFromTemplate(c, {
-    t, roles, fields, user: req.user, req, pairs, send: body.send, rel, title: body.title || t.title,
+    t, roles, fields, user: req.user, req, pairs, send: body.send, rel, title: body.title || t.title, fieldValues: body.fieldValues || {},
   })).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
   await logActivity({
     user: req.user, action: 'Document created from template', req,

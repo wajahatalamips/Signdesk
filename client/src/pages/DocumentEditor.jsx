@@ -433,9 +433,13 @@ export default function DocumentEditor({ mode = 'document' }) {
 
         <section>
           <h4>Fields {activeRecipient && byKey[activeRecipient] && <span className="muted small">for {byKey[activeRecipient].name}</span>}</h4>
-          {[['', Object.entries(FIELD_TYPES).filter(([, t]) => !t.group)], ['Employee details', Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'employee')]].map(([heading, entries]) => (
+          {[
+            ['', Object.entries(FIELD_TYPES).filter(([, t]) => !t.group), null],
+            ['Profile', Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'profile'), "A live profile photo captured by the signer (front camera / webcam) or uploaded."],
+            ['Employee details', Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'employee'), "Filled in from the signer's employee record (or typed by signers who aren't employees)"],
+          ].map(([heading, entries, hint]) => (
             <div key={heading || 'fields'}>
-              {heading && <div className="tool-group" title="Filled in from the signer's employee record (or typed by signers who aren't employees)">{heading}</div>}
+              {heading && <div className="tool-group" title={hint || undefined}>{heading}</div>}
               <div className="tool-grid">
                 {entries.map(([type, t]) => (
                   <button

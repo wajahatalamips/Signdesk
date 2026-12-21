@@ -19,6 +19,27 @@ export function formatCnic(raw) {
   return `${digits.slice(0, 5)}-${digits.slice(5, 12)}-${digits.slice(12)}`;
 }
 
+/** Parse FlowHCM date values like "10/May/2017" (or ISO) to YYYY-MM-DD, else null. */
+export function parseFlowhcmDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const m = /^(\d{1,2})\/([A-Za-z]{3,})\/(\d{4})$/.exec(s);
+  if (m) {
+    const months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    const mon = months[m[2].slice(0, 3).toLowerCase()];
+    const day = Number(m[1]);
+    const year = Number(m[3]);
+    if (mon && day >= 1 && day <= 31 && year >= 1900 && year <= 2100) {
+      return `${String(year).padStart(4, '0')}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const d = new Date(s);
+  if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  return null;
+}
+
 export function flowhcmConfigured() {
   const { loginUrl, employeesUrl, email, password, token, authToken } = config.flowhcm;
   // Need credentials + either login URL or a ready auth header token.
@@ -129,8 +150,9 @@ export function mapFlowhcmEmployee(row) {
   const status = mapFlowhcmStatus(row.IsUserActive);
   const departmentName = String(row.DepartmentName || '').trim() || null;
   const designationName = String(row.DesignationName || '').trim() || null;
+  const joiningDate = parseFlowhcmDate(row.JoiningDate);
   if (!employeeCode || !fullName || !cnic) return null;
-  return { employeeCode, fullName, fatherName, cnic, email, status, departmentName, designationName };
+  return { employeeCode, fullName, fatherName, cnic, email, status, departmentName, designationName, joiningDate };
 }
 
 /**
@@ -161,18 +183,18 @@ export async function syncEmployeesFromFlowhcm({ createdBy } = {}) {
         await query(
           `UPDATE employees
               SET full_name = $2, father_name = $3, cnic = $4, email = $5, status = $6,
-                  department_name = $7, designation_name = $8, updated_at = now()
+                  department_name = $7, designation_name = $8, joining_date = $9, updated_at = now()
             WHERE id = $1`,
           [existing[0].id, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status,
-            mapped.departmentName, mapped.designationName],
+            mapped.departmentName, mapped.designationName, mapped.joiningDate],
         );
         result.updated += 1;
       } else {
         await query(
-          `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, joining_date, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
           [mapped.employeeCode, mapped.fullName, mapped.fatherName, mapped.cnic, mapped.email, mapped.status,
-            mapped.departmentName, mapped.designationName, createdBy || null],
+            mapped.departmentName, mapped.designationName, mapped.joiningDate, createdBy || null],
         );
         result.created += 1;
       }

@@ -148,7 +148,9 @@ export default function Employees() {
             <table className="table employees">
               <thead>
                 <tr>
-                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Department</th><th>Designation</th><th>Father name</th><th>CNIC no.</th><th>Email</th><th>Status</th><th>Fingerprints</th><th>Signed documents</th>
+                  <th>ID</th><th>Employee code</th><th>Full name</th><th>Department</th><th>Designation</th>
+                  {/* <th>Joining date</th> */}
+                  <th>Father name</th><th>CNIC no.</th><th>Email</th><th>Status</th><th>Fingerprints</th><th>Signed documents</th>
                   {(manage || canUpload) && <th>Actions</th>}
                 </tr>
               </thead>
@@ -166,6 +168,7 @@ export default function Employees() {
                       </td>
                       <td className="small">{e.departmentName || <span className="muted">—</span>}</td>
                       <td className="small">{e.designationName || <span className="muted">—</span>}</td>
+                      {/* <td className="small nowrap">{e.joiningDate || <span className="muted">—</span>}</td> */}
                       <td>{e.fatherName || <span className="muted">—</span>}</td>
                       <td className="nowrap">{e.cnic}</td>
                       <td className="small">{e.email ? <a href={`mailto:${e.email}`}>{e.email}</a> : <span className="muted">—</span>}</td>
@@ -329,6 +332,7 @@ function EmployeeForm({ employee, onClose, onSaved }) {
     email: employee.email || '',
     departmentName: employee.departmentName || '',
     designationName: employee.designationName || '',
+    joiningDate: employee.joiningDate || '',
     status: employee.status === 'inactive' ? 'inactive' : 'active',
   });
   const [busy, setBusy] = useState(false);
@@ -359,6 +363,7 @@ function EmployeeForm({ employee, onClose, onSaved }) {
         <label className="field-label">Email (optional)<input className="input" type="email" value={v.email} onChange={set('email')} maxLength={254} /></label>
         <label className="field-label">Department<input className="input" value={v.departmentName} onChange={set('departmentName')} maxLength={200} /></label>
         <label className="field-label">Designation<input className="input" value={v.designationName} onChange={set('designationName')} maxLength={200} /></label>
+        <label className="field-label">Joining date<input className="input" type="date" value={v.joiningDate || ''} onChange={set('joiningDate')} /></label>
         <label className="field-label">Status
           <select className="input" value={v.status} onChange={set('status')}>
             <option value="active">Active</option>

@@ -4,7 +4,7 @@ import { toDataUrl } from './images.js';
 import { PRINT_FIELD_TYPES } from './fieldTypes.js';
 
 /** Field types that map 1:1 to employee_biometric_impressions.kind. */
-export const EMPLOYEE_BIOMETRIC_KINDS = [...PRINT_FIELD_TYPES];
+export const EMPLOYEE_BIOMETRIC_KINDS = [...PRINT_FIELD_TYPES, 'PROFILE_PHOTO'];
 
 export function kindForPrintField(fieldType) {
   return EMPLOYEE_BIOMETRIC_KINDS.includes(fieldType) ? fieldType : null;

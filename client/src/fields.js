@@ -6,6 +6,7 @@ export const FIELD_TYPES = {
   LEFT_THUMBPRINT: { label: 'Left thumbprint', icon: '◉L', w: 62, h: 78, digit: 'left thumb' },
   RIGHT_THUMBPRINT: { label: 'Right thumbprint', icon: '◉R', w: 62, h: 78, digit: 'right thumb' },
   FINGERPRINT: { label: 'Fingerprint', icon: '◎', w: 62, h: 78 },
+  PROFILE_PHOTO: { label: 'Profile photo', icon: '📷', w: 90, h: 110, group: 'profile' },
   NAME: { label: 'Full name', icon: 'Aa', w: 160, h: 22 },
   DATE: { label: 'Date signed', icon: '📅', w: 100, h: 22 },
   TEXT: { label: 'Text', icon: 'T', w: 170, h: 22 },
@@ -17,6 +18,9 @@ export const FIELD_TYPES = {
   FATHER_NAME: { label: 'Father name', icon: 'Aa', w: 170, h: 22, group: 'employee' },
   CNIC: { label: 'CNIC', icon: 'CN', w: 130, h: 22, group: 'employee' },
   EMAIL: { label: 'Email', icon: '@', w: 190, h: 22, group: 'employee' },
+  DEPARTMENT: { label: 'Department', icon: 'Dp', w: 150, h: 22, group: 'employee' },
+  DESIGNATION: { label: 'Designation', icon: 'Dg', w: 150, h: 22, group: 'employee' },
+  JOINING_DATE: { label: 'Joining date', icon: '📅', w: 110, h: 22, group: 'employee' },
 };
 
 export const EMPLOYEE_FIELD_TYPES = Object.keys(FIELD_TYPES).filter((k) => FIELD_TYPES[k].group === 'employee');
@@ -37,7 +41,7 @@ export const STATUS_LABEL = {
   SIGNED: 'Signed',
 };
 
-export const isImageField = (t) => t === 'SIGNATURE' || t === 'INITIALS' || isPrintField(t);
+export const isImageField = (t) => t === 'SIGNATURE' || t === 'INITIALS' || t === 'PROFILE_PHOTO' || isPrintField(t);
 
 // Fields stamped as text: they have a font size.
 export const isTextField = (t) => t === 'NAME' || t === 'DATE' || t === 'TEXT' || isEmployeeField(t);

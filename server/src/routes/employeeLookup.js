@@ -1,7 +1,12 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import { query } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
+import { notFound, parse } from '../http.js';
 import { publicEmployeeSigner } from '../services/employeeSigners.js';
+import { EMPLOYEE_FIELDS, employeeValue } from '../services/fieldTypes.js';
+
+const uuid = z.string().uuid();
 
 /*
  * Find employees to add as signers (document editor, using a template, bulk send). For people who
@@ -29,4 +34,16 @@ employeeLookupRouter.get('/', async (req, res) => {
       ORDER BY (lower(employee_code) = lower($3)) DESC, lower(full_name)
       LIMIT $4`, [like, digits, q, limit]);
   res.json({ employees: rows.map(publicEmployeeSigner), total: rows[0]?.total ?? 0 });
+});
+
+/** Employee detail values for pre-checking / pre-filling template fields when an employee is selected. */
+employeeLookupRouter.get('/:id/values', async (req, res) => {
+  const id = parse(uuid, req.params.id);
+  const { rows } = await query('SELECT * FROM employees WHERE id = $1', [id]);
+  if (!rows[0]) throw notFound('Employee not found');
+  const e = rows[0];
+  const values = Object.fromEntries(
+    Object.keys(EMPLOYEE_FIELDS).map((k) => [k, employeeValue(k, e)]),
+  );
+  res.json({ values });
 });

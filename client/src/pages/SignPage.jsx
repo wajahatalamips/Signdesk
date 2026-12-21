@@ -6,6 +6,7 @@ import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
 import SignaturePad from '../components/SignaturePad.jsx';
 import FingerprintCapture from '../components/FingerprintCapture.jsx';
+import PhotoCapture from '../components/PhotoCapture.jsx';
 import { useAuth } from '../auth.jsx';
 import { FIELD_TYPES, isImageField, isEmployeeField, isPrintField } from '../fields.js';
 import {
@@ -59,11 +60,15 @@ export default function SignPage() {
       let fromSaved = 0;
       for (const f of d.fields) {
         const saved = savedSlot(f, d.saved)?.value;
-        if (isEmployeeField(f.type)) { if (d.employeeValues?.[f.type]) initial[f.id] = { text: d.employeeValues[f.type] }; }
+        if (isEmployeeField(f.type)) { const ev = d.employeeValues?.[f.type] || f.defaultValue; if (ev) initial[f.id] = { text: ev }; }
         else if (f.defaultValue) initial[f.id] = { text: f.defaultValue };
         else if (saved?.image) { initial[f.id] = { image: saved.image, meta: { method: 'saved' } }; fromSaved += 1; }
         else if (saved?.text) { initial[f.id] = { text: saved.text }; fromSaved += 1; }
         else if (isPrintField(f.type) && f.capturePolicy !== 'scanner' && d.employeePrints?.[f.type]?.image) {
+          initial[f.id] = { image: d.employeePrints[f.type].image, meta: d.employeePrints[f.type].meta };
+          fromSaved += 1;
+        }
+        else if (f.type === 'PROFILE_PHOTO' && d.employeePrints?.[f.type]?.image) {
           initial[f.id] = { image: d.employeePrints[f.type].image, meta: d.employeePrints[f.type].meta };
           fromSaved += 1;
         }
@@ -203,6 +208,15 @@ export default function SignPage() {
       }
       setModal({ kind: 'PRINT', field: f });
     }
+    else if (f.type === 'PROFILE_PHOTO') {
+      const filled = fields.find((x) => x.type === 'PROFILE_PHOTO' && values[x.id]?.image);
+      if (filled && !values[f.id]?.image) {
+        applyToSameType('PROFILE_PHOTO', values[filled.id]);
+        setNotice('Your profile photo was added to every matching field on this document.');
+        return;
+      }
+      setModal({ kind: 'PROFILE_PHOTO', field: f });
+    }
     else if (f.type === 'CHECKBOX') setValue(f.id, { text: values[f.id]?.text === 'true' ? 'false' : 'true' });
   };
 
@@ -288,7 +302,7 @@ export default function SignPage() {
         <PdfViewer
           load={load}
           renderOverlay={(page, pageInfo) => fields.filter((f) => f.page === page).map((f) => (
-            <SignField key={f.id} f={f} scale={pageInfo.scale} value={values[f.id]} fromEmployee={!!info.employeeValues?.[f.type]} done={isDone(f)} onOpen={() => openField(f)} onText={(text) => setValue(f.id, { text })} />
+            <SignField key={f.id} f={f} scale={pageInfo.scale} value={values[f.id]} fromEmployee={!!(info.employeeValues?.[f.type] || (isEmployeeField(f.type) && f.defaultValue))} done={isDone(f)} onOpen={() => openField(f)} onText={(text) => setValue(f.id, { text })} />
           ))}
         />
       </div>
@@ -360,6 +374,17 @@ export default function SignPage() {
           onDone={({ image, meta, biometricSessionId }) => {
             applyToSameType(modal.field.type, { image, meta, biometricSessionId });
             setNotice(`Your ${FIELD_TYPES[modal.field.type].label.toLowerCase()} was added to every matching field on this document.`);
+            setModal(null);
+          }}
+        />
+      )}
+      {modal?.kind === 'PROFILE_PHOTO' && (
+        <PhotoCapture
+          title="Add your profile photo"
+          onClose={() => setModal(null)}
+          onDone={({ image, meta }) => {
+            applyToSameType('PROFILE_PHOTO', { image, meta });
+            setNotice('Your profile photo was added to this document. It will be saved with your signature.');
             setModal(null);
           }}
         />

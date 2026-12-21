@@ -13,6 +13,8 @@ import { loadRecipients, loadFields, publicField, finalizeIfComplete } from '../
 import { contactForSigner, loadSavedValues, saveSignerValues, deleteFiles } from '../services/savedValues.js';
 import { findSignerSession, normalizeCnic } from './signerApp.js';
 import { EMPLOYEE_FIELD_TYPES, PRINT_FIELD_TYPES, employeeValue, printFieldLabel } from '../services/fieldTypes.js';
+
+const SIGN_IMAGE_TYPES = ['SIGNATURE', 'INITIALS', 'THUMBPRINT', 'FINGERPRINT', 'LEFT_THUMBPRINT', 'RIGHT_THUMBPRINT', 'PROFILE_PHOTO'];
 import { loadsForSigning, upsertFromSigning, deleteStoredFiles } from '../services/employeeBiometrics.js';
 
 // Public routes, authorised only by the random token in the signing link
@@ -325,6 +327,11 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
             : `Please complete the ${printFieldLabel(f.type).toLowerCase()} field`);
         }
         break;
+      case 'PROFILE_PHOTO':
+        if (v.image) image = decodePng(v.image);
+        if (v.meta) meta = v.meta;
+        if (f.required && !image) throw badRequest('Please add your profile photo');
+        break;
       case 'DATE':
         text = signDate; // date of signing is set by the server, not the browser
         break;
@@ -336,9 +343,12 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
       case 'EMPLOYEE_NAME':
       case 'FATHER_NAME':
       case 'CNIC':
-      case 'EMAIL': {
-        // From the employee record when there is one; otherwise typed by the signer.
-        text = fromEmployee[f.type] ?? ((v.text ?? '').trim() || null);
+      case 'EMAIL':
+      case 'DEPARTMENT':
+      case 'DESIGNATION':
+      case 'JOINING_DATE': {
+        // From the employee record when there is one; otherwise manual prefill or typed by the signer.
+        text = fromEmployee[f.type] ?? (f.default_value || ((v.text ?? '').trim() || null));
         if (!fromEmployee[f.type] && text && f.type === 'CNIC') {
           text = normalizeCnic(text);
           if (!text) throw badRequest('Enter the CNIC as 13 digits, e.g. 12345-1234567-1');

@@ -31,6 +31,7 @@ const employeeSchema = z.object({
   status: statusSchema.optional(),
   departmentName: z.string().trim().max(200).optional().nullable().transform((v) => v || null),
   designationName: z.string().trim().max(200).optional().nullable().transform((v) => v || null),
+  joiningDate: z.union([z.literal(''), z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Joining date must be YYYY-MM-DD')]).optional().nullable().transform((v) => v || null),
 });
 
 export const publicEmployee = (e, documents = [], biometrics = null) => ({
@@ -43,6 +44,7 @@ export const publicEmployee = (e, documents = [], biometrics = null) => ({
   email: e.email,
   departmentName: e.department_name,
   designationName: e.designation_name,
+  joiningDate: e.joining_date ? new Date(e.joining_date).toISOString().slice(0, 10) : null,
   status: e.status === 'inactive' ? 'inactive' : 'active',
   // Locked for a while after repeated wrong access codes in the signer app.
   appLockedUntil: e.locked_until && new Date(e.locked_until) > new Date() ? e.locked_until : null,
@@ -144,9 +146,9 @@ employeesRouter.post('/', requirePermission('employees.manage'), async (req, res
   let row;
   try {
     ({ rows: [row] } = await query(
-      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status, b.departmentName, b.designationName, req.user.id]));
+      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, joining_date, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status, b.departmentName, b.designationName, b.joiningDate, req.user.id]));
   } catch (e) { throw uniqueError(e); }
   await logActivity({ user: req.user, action: 'Employee added', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   res.status(201).json({ employee: publicEmployee(row) });
@@ -159,9 +161,9 @@ employeesRouter.patch('/:id', requirePermission('employees.manage'), async (req,
   try {
     ({ rows: [row] } = await query(
       `UPDATE employees SET employee_code = $2, full_name = $3, father_name = $4, cnic = $5, email = $6, status = $7,
-              department_name = $8, designation_name = $9, updated_at = now()
+              department_name = $8, designation_name = $9, joining_date = $10, updated_at = now()
         WHERE id = $1 RETURNING *`, [parse(uuid, req.params.id), b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status,
-        b.departmentName, b.designationName]));
+        b.departmentName, b.designationName, b.joiningDate]));
   } catch (e) { throw uniqueError(e); }
   if (!row) throw notFound('Employee not found');
   await logActivity({ user: req.user, action: 'Employee updated', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
