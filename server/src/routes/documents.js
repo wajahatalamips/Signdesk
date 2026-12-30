@@ -8,6 +8,7 @@ import { config } from '../config.js';
 import { query, tx } from '../db.js';
 import { requireAuth, requirePermission } from '../auth.js';
 import { FIELD_TYPES, TEXT_FIELD_TYPES, PRINT_FIELD_TYPES } from '../services/fieldTypes.js';
+import { unknownVariables, VARIABLE_NAMES } from '../services/variables.js';
 import {
   can, documentAccess, documentCapabilities, DOC_LEVEL_NAME, DOCUMENT_LEVEL_SQL, documentLevelParams,
 } from '../services/permissions.js';
@@ -213,6 +214,8 @@ const setupSchema = z.object({
     required: z.boolean().default(true),
     label: z.string().max(120).optional().nullable(),
     fontSize: z.number().min(4).max(72).optional().nullable(),   // points; null = automatic
+    fontMin: z.number().min(4).max(72).optional().nullable(),    // smallest size shrink-to-fit may use
+    align: z.enum(['left', 'center', 'right']).optional(),       // horizontal alignment in the field box
     defaultValue: z.string().max(500).optional().nullable(),     // pre-filled by the sender (NAME, TEXT)
     locked: z.boolean().optional(),                              // signer cannot change defaultValue
     capturePolicy: z.enum(['scanner']).optional().nullable(),    // thumbprint/fingerprint: live scanner only
@@ -271,6 +274,11 @@ documentsRouter.put('/:id/setup', async (req, res) => {
     if (!keys.has(f.recipientKey)) throw badRequest('A field is assigned to an unknown recipient');
     if (f.page >= doc.page_count) throw badRequest('A field is on a page that does not exist');
     if (f.x + f.width > 1.0001 || f.y + f.height > 1.0001) throw badRequest('A field extends past the page edge');
+    // Catch a mistyped variable here, where the sender can fix it, rather than in front of a signer.
+    const bad = unknownVariables(f.defaultValue);
+    if (bad.length) {
+      throw badRequest(`${bad.map((n) => `{{${n}}}`).join(', ')} ${bad.length > 1 ? 'are not variables' : 'is not a variable'}. Available: ${VARIABLE_NAMES.map((n) => `{{${n}}}`).join(', ')}`);
+    }
   }
 
   await tx(async (c) => {
@@ -314,10 +322,11 @@ documentsRouter.put('/:id/setup', async (req, res) => {
     }
     for (const f of body.fields) {
       await c.query(
-        `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, font_min, align, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
         [doc.id, idByKey.get(f.recipientKey), f.type, f.page, f.x, f.y, f.width, f.height,
-          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f),
+          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null,
+          TEXT_FIELD_TYPES.includes(f.type) ? f.fontMin ?? null : null, f.align ?? 'left', ...prefill(f),
           PRINT_FIELD_TYPES.includes(f.type) ? f.capturePolicy ?? null : null],
       );
     }

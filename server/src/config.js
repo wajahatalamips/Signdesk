@@ -17,7 +17,7 @@ export const config = {
   appName: process.env.APP_NAME || 'SignDesk',
   port: Number(process.env.PORT || 4000),
   // Public URL of the web app; used to build signing links and reset links.
-  appUrl: (process.env.APP_URL || 'http://localhost:5173').replace(/\/$/, ''),
+  appUrl: (process.env.APP_URL || 'http://localhost:5434').replace(/\/$/, ''),
   databaseUrl: required('DATABASE_URL', isProd ? undefined : 'postgres://signdesk:signdesk@localhost:5433/signdesk'),
   jwtSecret: required('JWT_SECRET', isProd ? undefined : 'dev-only-insecure-secret-change-me'),
   jwtTtl: process.env.JWT_TTL || '7d',

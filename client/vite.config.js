@@ -45,7 +45,7 @@ function pdfjsAssets() {
 export default defineConfig({
   plugins: [react(), pdfjsAssets()],
   server: {
-    port: 5173,
+    port: 5434,
     host: true,   // reachable from phones/tablets on the same network (signer app testing)
     // Domain names the dev server answers to (IP addresses always work). Add more with
     // ALLOWED_HOSTS=a.example.com,b.example.com

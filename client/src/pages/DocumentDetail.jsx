@@ -88,7 +88,7 @@ export default function DocumentDetail() {
         <PdfViewer load={load} />
       </div>
       <aside className="detail-side">
-        <Link to="/" className="small">← Signing requests</Link>
+        <Link to="/" className="small">← Signing Requests</Link>
         {!access.isOwner && (
           <div className="alert info small">
             <b>{may.send || may.void || may.delete || may.share ? `You can ${access.level}` : 'View only'}</b>
@@ -99,6 +99,7 @@ export default function DocumentDetail() {
         {doc.templateTitle && (
           <div className="muted small">From document{' '}
             {doc.templateId ? <Link to={`/templates/${doc.templateId}/use`}>{doc.templateTitle}</Link> : <>{doc.templateTitle} (deleted)</>}
+            {doc.templateVersion != null && <span className="tpl-version" title="The revision of that document this request was created from">v{doc.templateVersion}</span>}
           </div>
         )}
         <div className="row gap wrap">

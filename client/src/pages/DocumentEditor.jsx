@@ -7,9 +7,16 @@ import PdfViewer from '../components/PdfViewer.jsx';
 import Modal from '../components/Modal.jsx';
 import ShareModal from '../components/ShareModal.jsx';
 import { TypeSelect } from '../components/DocumentTypes.jsx';
-import { FIELD_TYPES, RECIPIENT_COLORS, hexToRgba, isTextField, isPrintField, canPrefill, autoFontSize, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../fields.js';
+import { FIELD_TYPES, RECIPIENT_COLORS, hexToRgba, isTextField, isPrintField, isEmployeeField, canPrefill, autoFontSize, FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_MIN_DEFAULT, ALIGNMENTS } from '../fields.js';
+import PreviewAs from '../components/PreviewAs.jsx';
+import VariablePalette from '../components/VariablePalette.jsx';
+import { previewVariables, hasVariables, VARIABLES } from '../variables.js';
+import { fitTextSize } from '../lib/fitText.js';
 
 const FIELD_DRAG_TYPE = 'application/x-signdesk-field';
+// Dragging a variable is not the same gesture as dragging a field type: it carries the name of the
+// value as well, and lands as a text field the signer cannot edit.
+const VAR_DRAG_TYPE = 'application/x-signdesk-variable';
 
 let tempId = 0;
 const newKey = (p) => `${p}-${Date.now().toString(36)}-${(tempId++).toString(36)}`;
@@ -36,6 +43,8 @@ export default function DocumentEditor({ mode = 'document' }) {
   const [fields, setFields] = useState([]);
   const [activeRecipient, setActiveRecipient] = useState(null);
   const [tool, setTool] = useState(null);
+  const [toolVar, setToolVar] = useState(null);     // a variable waiting for a click on the page
+  const [livePreview, setLivePreview] = useState(true);
   const [selected, setSelected] = useState(null);
   const [sheetOpen, setSheetOpen] = useState(false);   // phones/tablets: settings slide up over the page
   const [dirty, setDirty] = useState(false);
@@ -45,10 +54,22 @@ export default function DocumentEditor({ mode = 'document' }) {
   const [pageInfos, setPageInfos] = useState([]);
   const [description, setDescription] = useState('');
   const [shared, setShared] = useState(false);
+  const [department, setDepartment] = useState('');
+  const [category, setCategory] = useState('');
+  // Named bodyText, not body: the document branch of save() declares its own `const body`, and a
+  // shared name would put this one in that function's temporal dead zone.
+  const [bodyText, setBodyText] = useState('');
+  const [kind, setKind] = useState('upload');
+  const [rules, setRules] = useState({ requireLiveness: false, requireThumb: false, requireSig: true });
+  const [studioText, setStudioText] = useState(false);   // composed templates: write the words instead of placing fields
+  const [zoom, setZoom] = useState(1);
+  const [rev, setRev] = useState(0);                     // bumped after a save re-renders the PDF
+  const [version, setVersion] = useState(null);
   const [access, setAccess] = useState(null);   // what this user may do here (from the server)
   const [owner, setOwner] = useState(null);
   const [employee, setEmployee] = useState(null);
   const [sharing, setSharing] = useState(false);
+  const [previewAs, setPreviewAs] = useState(null);   // employee details shown in the fields, preview only
 
   const applyServer = useCallback((d) => {
     if (d.template) {
@@ -58,6 +79,16 @@ export default function DocumentEditor({ mode = 'document' }) {
       setTypeId(d.template.typeId);
       setDescription(d.template.description || '');
       setShared(d.template.shared);
+      setDepartment(d.template.department || '');
+      setCategory(d.template.category || '');
+      setKind(d.template.kind || 'upload');
+      setBodyText(d.template.body || '');
+      setRules({
+        requireLiveness: !!d.template.requireLiveness,
+        requireThumb: !!d.template.requireThumb,
+        requireSig: !!d.template.requireSig,
+      });
+      setVersion(d.template.version ?? null);
       setAccess(d.template.access);
       setRecipients(d.roles.map((r) => ({ key: r.id, name: r.name, email: '', color: r.color })));
       setFields(d.fields.map((f) => ({ ...f, key: f.id, recipientKey: f.roleId })));
@@ -85,7 +116,12 @@ export default function DocumentEditor({ mode = 'document' }) {
     api(`${base}/${id}`).then((d) => {
       if (isTpl) {
         if (!d.template.access.can.edit) nav(`/templates/${id}/use`, { replace: true });
-        else applyServer(d);
+        else {
+          applyServer(d);
+          // A composed template with nothing on it yet opens on its words: there is no point
+          // placing fields over a page that hasn't been written.
+          if (d.template.kind === 'composed' && d.fields.length === 0) setStudioText(true);
+        }
       } else if (d.document.status !== 'DRAFT' || !d.access.can.edit) nav(`/documents/${id}`, { replace: true });
       else {
         applyServer(d);
@@ -105,7 +141,40 @@ export default function DocumentEditor({ mode = 'document' }) {
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
 
-  const load = useCallback(() => fetchArrayBuffer(`${base}/${id}/file`), [base, id]);
+  /*
+   * The page under the fields. Normally the saved PDF; with Live Preview on, a composed template
+   * is rendered again from the text as it stands in the editor, with the chosen person's details
+   * filled in, so the words on the page follow Live Preview just as the fields over them do.
+   */
+  const previewState = useRef(null);
+  previewState.current = { title, bodyText, department, category, previewAs, livePreview, kind };
+  const [previewNonce, setPreviewNonce] = useState(0);
+
+  // Typing shouldn't re-render a PDF on every keystroke: settle first, then ask once.
+  useEffect(() => {
+    if (!isTpl || kind !== 'composed' || !livePreview || !previewAs) return undefined;
+    const t = setTimeout(() => setPreviewNonce((n) => n + 1), 400);
+    return () => clearTimeout(t);
+  }, [isTpl, kind, livePreview, previewAs, title, bodyText, department, category]);
+
+  const load = useCallback(async () => {
+    const saved = () => fetchArrayBuffer(`${base}/${id}/file`);
+    const cur = previewState.current;
+    if (!isTpl || cur.kind !== 'composed' || !cur.livePreview || !cur.previewAs) return saved();
+    try {
+      const res = await api(`/templates/${id}/preview`, { method: 'POST', raw: true, body: {
+        title: cur.title,
+        body: cur.bodyText,
+        department: cur.department.trim() || null,
+        category: cur.category.trim() || null,
+        values: cur.previewAs.values,
+      } });
+      return res.arrayBuffer();
+    } catch {
+      // A preview is a convenience; if it can't be built, show the page that is actually saved.
+      return saved();
+    }
+  }, [base, id, rev, isTpl, livePreview, previewNonce]);
   const byKey = useMemo(() => Object.fromEntries(recipients.map((r) => [r.key, r])), [recipients]);
 
   const change = (fn) => { fn(); setDirty(true); };
@@ -143,10 +212,11 @@ export default function DocumentEditor({ mode = 'document' }) {
   const pasteCount = useRef(0);
 
   // Add a field of `type` centred on (fx, fy), given as fractions of the page.
-  const addField = (type, page, fx, fy, info) => {
+  const addField = (type, page, fx, fy, info, variable = null) => {
     if (!activeRecipient) { setError(`Add a ${isTpl ? 'role' : 'signer'} first, then place fields for them.`); return; }
     const t = FIELD_TYPES[type];
     if (!t) return;
+    const varLabel = variable ? VARIABLES.find(([n]) => n === variable)?.[1] ?? variable : null;
     const width = Math.min(0.9, t.w / info.widthPt);
     const height = Math.min(0.9, t.h / info.heightPt);
     const f = {
@@ -159,8 +229,13 @@ export default function DocumentEditor({ mode = 'document' }) {
       width,
       height,
       required: type !== 'CHECKBOX',
-      label: type === 'TEXT' ? '' : null,
+      label: variable ? varLabel : type === 'TEXT' ? '' : null,
       fontSize: null,
+      fontMin: null,
+      align: 'left',
+      // A variable is the sender's text, not the signer's: it is locked, so what the employee
+      // record says at signing time is what gets stamped.
+      ...(variable ? { defaultValue: `{{${variable}}}`, locked: true } : {}),
     };
     lastPage.current = page;
     change(() => setFields((fs) => [...fs, f]));
@@ -170,12 +245,29 @@ export default function DocumentEditor({ mode = 'document' }) {
   const placeField = (page, fx, fy, info) => {
     lastPage.current = page;
     if (!tool) { setSelected(null); return; }
-    addField(tool, page, fx, fy, info);
+    addField(tool, page, fx, fy, info, toolVar);
+    // A field type stays armed so a row of them can be placed; a variable is placed once.
+    if (toolVar) { setTool(null); setToolVar(null); }
   };
 
   const dropField = (page, fx, fy, info, dt) => {
-    addField(dt.getData(FIELD_DRAG_TYPE), page, fx, fy, info);
+    const variable = dt.types.includes(VAR_DRAG_TYPE) ? dt.getData(VAR_DRAG_TYPE) : null;
+    addField(variable ? 'TEXT' : dt.getData(FIELD_DRAG_TYPE), page, fx, fy, info, variable);
     setTool(null);
+    setToolVar(null);
+  };
+
+  /** Click on a variable: into the words in Edit Vars, or armed for the page in Place Fields. */
+  // Set by the text editor while it is open, so the rail can drop a variable at the caret.
+  const insertIntoBody = useRef(null);
+  const useVariable = (name) => {
+    if (kind === 'composed' && studioText) {
+      insertIntoBody.current?.(name);
+      return;
+    }
+    setTool('TEXT');
+    setToolVar(name);
+    setSheetOpen(false);
   };
 
   // Paste a copy of `src`: onto the page last clicked, slightly offset when that is the source page.
@@ -208,7 +300,7 @@ export default function DocumentEditor({ mode = 'document' }) {
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
       if (mod && k === 'v' && clipboard.current) { e.preventDefault(); pasteField(clipboard.current); return; }
-      if (e.key === 'Escape') { setSelected(null); setTool(null); return; }
+      if (e.key === 'Escape') { setSelected(null); setTool(null); setToolVar(null); return; }
       const f = fields.find((x) => x.key === selected);
       if (!f) return;
       if (mod && (k === 'c' || k === 'x')) {
@@ -248,11 +340,17 @@ export default function DocumentEditor({ mode = 'document' }) {
           signingOrder,
           shared,
           typeId,
+          department: department.trim() || null,
+          category: category.trim() || null,
+          ...(kind === 'composed' ? { body: bodyText } : {}),
+          ...rules,
           roles: recipients.map((r) => ({ key: r.key, name: r.name.trim(), color: r.color })),
           fields: fields.map((f) => ({
             roleKey: f.recipientKey, type: f.type, page: f.page,
             x: f.x, y: f.y, width: f.width, height: f.height, required: f.required, label: f.label || null,
             fontSize: isTextField(f.type) ? f.fontSize ?? null : null,
+            fontMin: isTextField(f.type) ? f.fontMin ?? null : null,
+            align: isTextField(f.type) ? f.align || 'left' : 'left',
             defaultValue: canPrefill(f.type) ? f.defaultValue || null : null,
             locked: canPrefill(f.type) && !!f.locked && !!f.defaultValue?.trim(),
             capturePolicy: isPrintField(f.type) ? f.capturePolicy ?? null : null,
@@ -260,6 +358,8 @@ export default function DocumentEditor({ mode = 'document' }) {
         } });
         applyServer(d);
         setSelected(null);
+        // The page under the fields was just re-rendered from the new text, so reload it.
+        if (kind === 'composed') setRev((n) => n + 1);
         return d;
       }
       const body = {
@@ -276,6 +376,8 @@ export default function DocumentEditor({ mode = 'document' }) {
           recipientKey: f.recipientKey, type: f.type, page: f.page,
           x: f.x, y: f.y, width: f.width, height: f.height, required: f.required, label: f.label || null,
             fontSize: isTextField(f.type) ? f.fontSize ?? null : null,
+            fontMin: isTextField(f.type) ? f.fontMin ?? null : null,
+            align: isTextField(f.type) ? f.align || 'left' : 'left',
             defaultValue: canPrefill(f.type) ? f.defaultValue || null : null,
             locked: canPrefill(f.type) && !!f.locked && !!f.defaultValue?.trim(),
             capturePolicy: isPrintField(f.type) ? f.capturePolicy ?? null : null,
@@ -354,6 +456,9 @@ export default function DocumentEditor({ mode = 'document' }) {
   if (!doc) return <div className="page">{error ? <div className="alert error">{error}</div> : <div className="center-block"><div className="spinner" /></div>}</div>;
 
   const sel = fields.find((f) => f.key === selected);
+  // Live Preview off means the page shows what is written, braces and all, even while a person is
+  // chosen under Preview As — so the author can read their own text without losing their place.
+  const shownAs = livePreview ? previewAs : null;
 
   return (
     <div className={`editor has-sheet ${sheetOpen ? 'sheet-open' : ''}`}>
@@ -363,29 +468,15 @@ export default function DocumentEditor({ mode = 'document' }) {
           <b>{selected ? 'Field settings' : 'Signers & fields'}</b>
           <button type="button" className="btn small primary" onClick={() => setSheetOpen(false)}>Done</button>
         </div>
-        {isTpl ? <Link to="/templates" className="small">← Documents</Link> : <Link to={employee ? '/employees' : '/'} className="small">← {employee ? 'Employees' : 'Signing requests'}</Link>}
+        {isTpl ? <Link to="/templates" className="small">← Department Templates</Link> : <Link to={employee ? '/employees' : '/'} className="small">← {employee ? 'Employees & Tracker' : 'Signing Requests'}</Link>}
         {employee && <div className="alert info small">Agreement for <b>{employee.fullName}</b> ({employee.employeeCode}). They're already added as the signer: place their signature fields, then create the signing link.</div>}
         <label className="field-label">{isTpl ? 'Document name' : 'Document title'}
           <input className="input" value={title} maxLength={200} onChange={(e) => change(() => setTitle(e.target.value))} />
         </label>
-        <div className="field-label">Type
-          <TypeSelect value={typeId} onChange={(v) => change(() => setTypeId(v))} />
-        </div>
-        {isTpl && (
-          <>
-            <label className="field-label">Description (optional)
-              <textarea className="input" rows={2} value={description} maxLength={1000} onChange={(e) => change(() => setDescription(e.target.value))} />
-            </label>
-            {access?.can.share && (
-              <>
-                <label className="check">
-                  <input type="checkbox" checked={shared} onChange={(e) => change(() => setShared(e.target.checked))} />
-                  Everyone can use this document
-                </label>
-                <p className="muted small tight">To share with specific people or teams, or let others edit it, use Share on the Documents page.</p>
-              </>
-            )}
-          </>
+        {!isTpl && (
+          <div className="field-label">Type
+            <TypeSelect value={typeId} onChange={(v) => change(() => setTypeId(v))} />
+          </div>
         )}
 
         <section>
@@ -432,15 +523,45 @@ export default function DocumentEditor({ mode = 'document' }) {
         </section>
 
         <section>
+          <h4>Dynamic Variables</h4>
+          <p className="muted small tight">
+            {kind === 'composed' && studioText
+              ? 'Click one to drop it into the words at the cursor.'
+              : 'Drag one onto the page, or click it and then click where it goes. It lands as a locked text field.'}
+          </p>
+          <div className="var-rail">
+            {VARIABLES.map(([name, label]) => (
+              <button
+                key={name}
+                type="button"
+                className={`var-row ${toolVar === name ? 'active' : ''}`}
+                title={`{{${name}}} — ${label}`}
+                draggable={!(kind === 'composed' && studioText) && !!activeRecipient}
+                onDragStart={(e) => { e.dataTransfer.setData(VAR_DRAG_TYPE, name); e.dataTransfer.effectAllowed = 'copy'; }}
+                onClick={() => useVariable(name)}
+              >
+                <code>{`{{${name}}}`}</code>
+                <span className="var-tag">{label.split(/[\s/]+/)[0]}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section>
           <h4>Fields {activeRecipient && byKey[activeRecipient] && <span className="muted small">for {byKey[activeRecipient].name}</span>}</h4>
           {[
-            ['', Object.entries(FIELD_TYPES).filter(([, t]) => !t.group), null],
-            ['Profile', Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'profile'), "A live profile photo captured by the signer (front camera / webcam) or uploaded."],
-            ['Employee details', Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'employee'), "Filled in from the signer's employee record (or typed by signers who aren't employees)"],
+            ['Employee & text fields', [
+              ...Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'employee'),
+              ...Object.entries(FIELD_TYPES).filter(([type, t]) => !t.group && !isPrintField(type) && !['SIGNATURE', 'INITIALS', 'PROFILE_PHOTO'].includes(type)),
+            ], "Employee fields come from the signer's employee record; the rest are typed by the signer or pre-filled by you."],
+            ['Signature & biometric', [
+              ...Object.entries(FIELD_TYPES).filter(([type, t]) => !t.group && (isPrintField(type) || ['SIGNATURE', 'INITIALS'].includes(type))),
+              ...Object.entries(FIELD_TYPES).filter(([, t]) => t.group === 'profile'),
+            ], 'What the signer provides at the moment of signing: a signature, a print from the scanner, or a photo from the camera.'],
           ].map(([heading, entries, hint]) => (
             <div key={heading || 'fields'}>
-              {heading && <div className="tool-group" title={hint || undefined}>{heading}</div>}
-              <div className="tool-grid">
+              <div className="tool-group" title={hint || undefined}>{heading}</div>
+              <div className="tool-list">
                 {entries.map(([type, t]) => (
                   <button
                     key={type}
@@ -470,6 +591,21 @@ export default function DocumentEditor({ mode = 'document' }) {
           <p className="muted small tight">Ctrl+C / Ctrl+V copy and paste a field (click a page first to paste there), Ctrl+D duplicates, arrow keys nudge (Shift for bigger steps).</p>
         </section>
 
+        {!isTpl && fields.some((f) => isEmployeeField(f.type) || hasVariables(f.defaultValue)) && (
+          <section className="props">
+            <h4>Check the fit</h4>
+            <PreviewAs value={previewAs} onChange={setPreviewAs} />
+            {previewAs ? (
+              <p className="muted small tight">
+                Employee fields and {'{{variables}}'} show {previewAs.label}&apos;s details at roughly the size they
+                will be stamped. A red <b>!</b> marks a value too long for its field. Nothing is saved.
+              </p>
+            ) : (
+              <p className="muted small tight">Fill the employee fields and variables with a real employee&apos;s details to see whether long names and titles fit.</p>
+            )}
+          </section>
+        )}
+
         {sel && pageInfos[sel.page] && (
           <FieldProps
             key={sel.key}
@@ -483,6 +619,44 @@ export default function DocumentEditor({ mode = 'document' }) {
             onCopyAll={() => duplicateToAllPages(sel.key)}
             onDelete={() => removeField(sel.key)}
           />
+        )}
+
+        {isTpl && (
+          <section className="tpl-settings">
+            <h4>Template Settings</h4>
+            <div className="field-label">Type
+              <TypeSelect value={typeId} onChange={(v) => change(() => setTypeId(v))} />
+            </div>
+            <label className="field-label">Description (optional)
+              <textarea className="input" rows={2} value={description} maxLength={1000} onChange={(e) => change(() => setDescription(e.target.value))} />
+            </label>
+            <div className="field-row">
+              <label className="field-label">Department (optional)
+                <input className="input" value={department} maxLength={120} placeholder="e.g. Human Resources"
+                  onChange={(e) => change(() => setDepartment(e.target.value))} />
+              </label>
+              <label className="field-label">Category (optional)
+                <input className="input" value={category} maxLength={80} placeholder="e.g. Agreement"
+                  onChange={(e) => change(() => setCategory(e.target.value))} />
+              </label>
+            </div>
+            <BiometricRules rules={rules} fields={fields} onChange={(r) => change(() => setRules(r))} />
+            {version != null && (
+              <p className="muted small tight">
+                Version <b>v{version}</b>. Saving a change to the words, roles or fields makes it v{version + 1}; every
+                signing request records the version it was created from.
+              </p>
+            )}
+            {access?.can.share && (
+              <>
+                <label className="check">
+                  <input type="checkbox" checked={shared} onChange={(e) => change(() => setShared(e.target.checked))} />
+                  Everyone can use this template
+                </label>
+                <p className="muted small tight">To share with specific people or teams, or let others edit it, use Share on the Department Templates page.</p>
+              </>
+            )}
+          </section>
         )}
 
         <div className="side-actions">
@@ -515,7 +689,35 @@ export default function DocumentEditor({ mode = 'document' }) {
         </div>
       </aside>
 
-      <section className={`editor-canvas ${tool ? 'placing' : ''}`}>
+      <section className={`editor-canvas ${tool ? 'placing' : ''} ${isTpl ? 'studio' : ''}`}>
+        {isTpl && (
+          <div className="studio-bar">
+            {kind === 'composed' && (
+              <div className="segmented">
+                <button type="button" className={studioText ? 'active' : ''} onClick={() => setStudioText(true)}>Edit Text</button>
+                <button type="button" className={!studioText ? 'active' : ''} onClick={() => setStudioText(false)}>Place Fields</button>
+              </div>
+            )}
+            <div className="spacer" />
+            <PreviewAs value={previewAs} onChange={(v) => { setPreviewAs(v); if (v) setLivePreview(true); }} inline />
+            <div className="segmented">
+              <button type="button" className={!livePreview ? 'active' : ''} onClick={() => setLivePreview(false)}
+                title="Show the variable names as they are written">Edit Vars</button>
+              <button type="button" className={livePreview ? 'active' : ''} onClick={() => setLivePreview(true)}
+                disabled={!previewAs} title={previewAs ? 'Show the values this person would see' : 'Choose someone under Preview As first'}>Live Preview</button>
+            </div>
+            {!studioText && (
+              <div className="zoom">
+                <button type="button" className="icon-btn" onClick={() => setZoom((z) => Math.max(0.5, Math.round((z - 0.1) * 10) / 10))} aria-label="Zoom out">−</button>
+                <button type="button" className="zoom-level" onClick={() => setZoom(1)} title="Back to 100%">{Math.round(zoom * 100)}%</button>
+                <button type="button" className="icon-btn" onClick={() => setZoom((z) => Math.min(2, Math.round((z + 0.1) * 10) / 10))} aria-label="Zoom in">+</button>
+              </div>
+            )}
+            <button type="button" className="btn small primary" onClick={() => save().catch(() => {})} disabled={busy || !dirty}>
+              {dirty ? 'Save Template' : 'Saved'}
+            </button>
+          </div>
+        )}
         {tool && (
           <div className="place-hint">
             <span>Tap the page where the <b>{FIELD_TYPES[tool]?.label.toLowerCase()}</b> field goes</span>
@@ -525,8 +727,23 @@ export default function DocumentEditor({ mode = 'document' }) {
         <button type="button" className="sheet-toggle btn primary" onClick={() => setSheetOpen(true)}>
           {selected ? '⚙ Field settings' : '☰ Signers & fields'}
         </button>
+        {isTpl && kind === 'composed' && studioText ? (
+          <StudioText
+            value={bodyText}
+            onChange={(v) => change(() => setBodyText(v))}
+            title={title}
+            department={department}
+            category={category}
+            preview={shownAs}
+            registerInsert={insertIntoBody}
+            onDone={() => (dirty ? save() : Promise.resolve()).then(() => setStudioText(false)).catch(() => {})}
+            busy={busy}
+            dirty={dirty}
+          />
+        ) : (
         <PdfViewer
           load={load}
+          maxWidth={Math.round(900 * zoom)}
           onPagesLoaded={setPageInfos}
           onPageClick={placeField}
           onPageDrop={dropField}
@@ -539,11 +756,13 @@ export default function DocumentEditor({ mode = 'document' }) {
               color={byKey[f.recipientKey]?.color || '#64748b'}
               owner={byKey[f.recipientKey]?.name || ''}
               selected={selected === f.key}
+              preview={shownAs}
               onSelect={() => { setSelected(f.key); setTool(null); lastPage.current = f.page; }}
               onChange={(p) => updateField(f.key, p)}
             />
           ))}
         />
+        )}
       </section>
 
       {sharing && <ShareModal kind="document" id={id} title={title} owner={owner} onClose={() => setSharing(false)} />}
@@ -728,7 +947,7 @@ const MIN_H_PT = 8;
  * A field on the page in the editor: drag to move, drag a handle to resize, double-click a
  * Name/Text field to type its value straight onto the page.
  */
-function EditableField({ f, info, color, owner, selected, onSelect, onChange }) {
+function EditableField({ f, info, color, owner, selected, preview, onSelect, onChange }) {
   const ref = useRef(null);
   const [editing, setEditing] = useState(false);
   const minW = MIN_W_PT / info.widthPt;
@@ -775,7 +994,22 @@ function EditableField({ f, info, color, owner, selected, onSelect, onChange }) 
   const t = FIELD_TYPES[f.type];
   const heightPt = f.height * info.heightPt;
   const textLike = isTextField(f.type);
-  const fontPx = textLike ? (f.fontSize || autoFontSize(heightPt)) * info.scale : undefined;
+  // "Preview as": show what this employee's details will look like in the box, at the size the
+  // server would stamp them. Preview only — nothing is saved and no value is sent to a signer.
+  // With "Preview as" on, an employee field shows that employee's value, and a prefilled text
+  // field shows its {{variables}} filled in from the same profile.
+  const previewValue = !preview ? null
+    : isEmployeeField(f.type) ? preview.values[f.type] || null
+      : hasVariables(f.defaultValue) ? previewVariables(f.defaultValue, preview.values, { date: new Date().toISOString().slice(0, 10) }) || null
+        : null;
+  const fit = previewValue
+    ? fitTextSize(previewValue, {
+      widthPt: f.width * info.widthPt, heightPt, fontSize: f.fontSize ?? null, fontMin: f.fontMin ?? null,
+    })
+    : null;
+  const fontPx = textLike ? ((fit ? fit.size : f.fontSize || autoFontSize(heightPt)) * info.scale) : undefined;
+  // Mirror the stamped alignment on the page preview.
+  const justify = textLike ? ({ center: 'center', right: 'flex-end' }[f.align] || 'flex-start') : undefined;
   const value = canPrefill(f.type) ? f.defaultValue || '' : '';
 
   let content;
@@ -794,6 +1028,8 @@ function EditableField({ f, info, color, owner, selected, onSelect, onChange }) 
         onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); setEditing(false); } }}
       />
     );
+  } else if (previewValue) {
+    content = <span className="placed-value preview-value" style={{ fontSize: fontPx }}>{previewValue}</span>;
   } else if (value) {
     content = <span className="placed-value" style={{ fontSize: fontPx }}>{value}</span>;
   } else {
@@ -808,12 +1044,16 @@ function EditableField({ f, info, color, owner, selected, onSelect, onChange }) 
       style={{
         left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.width * 100}%`, height: `${f.height * 100}%`,
         borderColor: color, background: hexToRgba(color, 0.12), color,
+        ...(justify ? { justifyContent: justify } : {}),
       }}
       onPointerDown={(e) => startDrag(e, 'move')}
       onDoubleClick={(e) => { if (canPrefill(f.type)) { e.stopPropagation(); setEditing(true); } }}
-      title={`${t.label} — ${owner}${canPrefill(f.type) ? ' (double-click to type a value)' : ''}`}
+      title={previewValue
+        ? `${t.label} — ${owner}\n${preview.label}: ${previewValue}\nStamped at about ${fit.size}pt${fit.overflows ? ' — too long for this field' : ''}`
+        : `${t.label} — ${owner}${canPrefill(f.type) ? ' (double-click to type a value)' : ''}`}
     >
       {content}
+      {fit?.overflows && <span className="overflow-badge" title="This value is too long for the field and will run past its edge. Widen the field or lower its minimum size.">!</span>}
       {f.locked && value && !editing && <span className="lock-badge" title="Signer can't change this">🔒</span>}
       {selected && !editing && HANDLES.map((h) => (
         <span key={h} className={`fh fh-${h}`} onPointerDown={(e) => startDrag(e, h)} />
@@ -854,6 +1094,7 @@ const roundPt = (v) => Math.round(v * 10) / 10;
 
 /** Properties of the selected field: type, owner, value, font size, position and size. */
 function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplicate, onCopyAll, onDelete }) {
+  const valueRef = useRef(null);
   const W = info.widthPt;
   const H = info.heightPt;
   const minW = MIN_W_PT / W;
@@ -867,6 +1108,8 @@ function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplica
     required: type === 'CHECKBOX' ? false : f.type === 'CHECKBOX' ? true : f.required,
     label: type === 'TEXT' ? f.label || '' : null,
     fontSize: isTextField(type) ? f.fontSize ?? null : null,
+    fontMin: isTextField(type) ? f.fontMin ?? null : null,
+    align: isTextField(type) ? f.align || 'left' : 'left',
     defaultValue: canPrefill(type) ? f.defaultValue ?? null : null,
     locked: canPrefill(type) ? !!f.locked : false,
     capturePolicy: isPrintField(type) ? f.capturePolicy ?? null : null,
@@ -892,6 +1135,7 @@ function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplica
         <>
           <label className="field-label">Value
             <input
+              ref={valueRef}
               className="input"
               value={f.defaultValue || ''}
               maxLength={500}
@@ -899,6 +1143,7 @@ function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplica
               onChange={(e) => onChange({ defaultValue: e.target.value })}
             />
           </label>
+          <VariablePalette value={f.defaultValue || ''} inputRef={valueRef} onChange={(v) => onChange({ defaultValue: v })} />
           <label className={`check ${f.defaultValue?.trim() ? '' : 'disabled'}`}>
             <input type="checkbox" disabled={!f.defaultValue?.trim()} checked={!!f.locked && !!f.defaultValue?.trim()} onChange={(e) => onChange({ locked: e.target.checked })} />
             Signer can't change this value
@@ -938,6 +1183,26 @@ function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplica
         </div>
       )}
 
+      {isTextField(f.type) && (
+        <div className="props-grid2">
+          <label className="field-label">Alignment
+            <select className="input" value={f.align || 'left'} onChange={(e) => onChange({ align: e.target.value })}>
+              {ALIGNMENTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select>
+          </label>
+          <div className="field-label">Shrink no smaller than (pt)
+            <NumInput value={f.fontMin ?? null} placeholder={`${FONT_MIN_DEFAULT}`} min={FONT_SIZE_MIN} max={FONT_SIZE_MAX} step={0.5}
+              onCommit={(v) => onChange({ fontMin: v == null ? null : clamp(Math.round(v * 2) / 2, FONT_SIZE_MIN, FONT_SIZE_MAX) })}
+              aria-label="Smallest font size in points" />
+          </div>
+        </div>
+      )}
+      {isTextField(f.type) && (
+        <p className="muted small tight">
+          Long text shrinks to fit, but never below this size &mdash; past that it overflows the field rather than becoming unreadable.
+        </p>
+      )}
+
       <div className="field-label">Position and size (pt)
         <div className="props-grid4">
           <label>X<NumInput value={roundPt(f.x * W)} min={0} step={1} onCommit={(v) => onChange({ x: clamp(v / W, 0, 1 - f.width) })} /></label>
@@ -956,5 +1221,104 @@ function FieldProps({ f, info, recipients, isTpl, pageCount, onChange, onDuplica
         <button type="button" className="btn small danger" onClick={onDelete} title="Delete key">Delete</button>
       </div>
     </section>
+  );
+}
+
+/*
+ * The proofs this agreement is meant to collect, as the author asked for them when they created
+ * the template. Ticking one here records the intention; it does not prove anything on its own, so
+ * the panel says plainly when a proof has been asked for and no field collects it yet.
+ */
+function BiometricRules({ rules, fields, onChange }) {
+  const has = (types) => fields.some((f) => types.includes(f.type));
+  const ROWS = [
+    ['requireSig', 'E-Signature', ['SIGNATURE', 'INITIALS'], 'Place an E-Signature field'],
+    ['requireThumb', 'Thumbprint Scan', ['THUMBPRINT', 'LEFT_THUMBPRINT', 'RIGHT_THUMBPRINT', 'FINGERPRINT'], 'Place a Thumbprint Scan field'],
+    ['requireLiveness', 'Photo Captured At Signing', ['PROFILE_PHOTO'], 'Place a Profile Photo field'],
+  ];
+  return (
+    <section className="props rules-panel">
+      <h4>Document Biometric Rules</h4>
+      {ROWS.map(([key, label, types, todo]) => (
+        <div key={key}>
+          <label className="check">
+            <input type="checkbox" checked={!!rules[key]} onChange={(e) => onChange({ ...rules, [key]: e.target.checked })} />
+            {label}
+          </label>
+          {rules[key] && !has(types) && <p className="muted small tight warn-text">Asked for, but nothing collects it yet. {todo}.</p>}
+        </div>
+      ))}
+      <p className="muted small tight">
+        These are shown on the template card so people picking an agreement know what it asks for.
+        Only a field that is actually filled in proves anything.
+      </p>
+    </section>
+  );
+}
+
+/*
+ * Writing the agreement itself, for a composed template. The sheet is A4-shaped so the line breaks
+ * you see are roughly the ones the rendered PDF will have; the rendering is still done on the
+ * server, and the Place Fields view shows that real PDF, never this approximation.
+ */
+function StudioText({ value, onChange, title, department, category, preview, onDone, busy, dirty, registerInsert }) {
+  const areaRef = useRef(null);
+
+  // The Dynamic Variables rail drops a name in here at the cursor, so one list of variables
+  // serves both the words and the fields.
+  useEffect(() => {
+    registerInsert.current = (name) => {
+      const el = areaRef.current;
+      const token = `{{${name}}}`;
+      const at = el && document.activeElement === el ? el.selectionStart : value.length;
+      const end = el && document.activeElement === el ? el.selectionEnd : value.length;
+      onChange((value.slice(0, at) + token + value.slice(end)).slice(0, 20000));
+      requestAnimationFrame(() => {
+        el?.focus();
+        el?.setSelectionRange(at + token.length, at + token.length);
+      });
+    };
+    return () => { registerInsert.current = null; };
+  }, [value, onChange, registerInsert]);
+  const chip = [department, category].filter(Boolean).join(' · ');
+  const shown = preview ? previewVariables(value, preview.values, { document_title: title }) : value;
+  return (
+    <div className="studio-text">
+      <div className="studio-sheet">
+        <div className="sheet-masthead">
+          {chip && <span className="sheet-chip">{chip.toUpperCase()}</span>}
+          <h3>{title || 'Untitled'}</h3>
+        </div>
+        {preview ? (
+          <div className="sheet-body preview" aria-label={`The text as ${preview.label} will read it`}>{shown}</div>
+        ) : (
+          <textarea
+            ref={areaRef}
+            className="sheet-body"
+            value={value}
+            maxLength={20000}
+            spellCheck
+            placeholder="Write the agreement. Use {{employee_name}} and the other variables to name the person who signs it."
+            onChange={(e) => onChange(e.target.value)}
+          />
+        )}
+      </div>
+      <div className="studio-text-side">
+        <h4>Writing This Agreement</h4>
+        <p className="muted small tight">
+          Click a variable in the Dynamic Variables list on the left to drop it in at the cursor. It is filled in from
+          the signer&apos;s employee record when the agreement is assigned, so one text reads correctly for everyone.
+          A variable with nothing behind it is removed rather than printed.
+        </p>
+        <p className="muted small tight">
+          A blank line starts a new paragraph. A short line that does not end in a full stop is set as a heading.
+        </p>
+        {preview && <p className="muted small tight">Showing {preview.label}&apos;s details. Switch to Edit Vars to keep writing.</p>}
+        <button type="button" className="btn primary block" onClick={onDone} disabled={busy}>
+          {dirty ? 'Save & Place Fields →' : 'Place Fields →'}
+        </button>
+        <p className="muted small tight">Saving re-renders the page. Fields you have already placed stay where they are.</p>
+      </div>
+    </div>
   );
 }

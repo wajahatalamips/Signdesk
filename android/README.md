@@ -24,7 +24,7 @@ cd android
 
 1. Copy `app-debug.apk` to the tablet (USB, email, shared drive) and open it. Allow installing from that source when Android asks.
 2. Open **SignDesk Signer** and enter the server address, e.g. `https://sign.yourcompany.com`.
-   While testing on the office network you can use the PC running SignDesk: `http://<PC IP address>:5173`
+   While testing on the office network you can use the PC running SignDesk: `http://<PC IP address>:5434`
    (`npm run dev`) or `http://<PC IP address>:4000` (after `npm run build`). The PC's firewall must allow it.
 3. To change the server later: **Settings → Server address** at the bottom of the sign-in screen.
 

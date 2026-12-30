@@ -13,6 +13,7 @@ import { loadRecipients, loadFields, publicField, finalizeIfComplete } from '../
 import { contactForSigner, loadSavedValues, saveSignerValues, deleteFiles } from '../services/savedValues.js';
 import { findSignerSession, normalizeCnic } from './signerApp.js';
 import { EMPLOYEE_FIELD_TYPES, PRINT_FIELD_TYPES, employeeValue, printFieldLabel } from '../services/fieldTypes.js';
+import { resolveVariables } from '../services/variables.js';
 
 const SIGN_IMAGE_TYPES = ['SIGNATURE', 'INITIALS', 'THUMBPRINT', 'FINGERPRINT', 'LEFT_THUMBPRINT', 'RIGHT_THUMBPRINT', 'PROFILE_PHOTO'];
 import { loadsForSigning, upsertFromSigning, deleteStoredFiles } from '../services/employeeBiometrics.js';
@@ -72,12 +73,15 @@ async function employeeForSigner(s) {
 }
 
 /** Values for this signer's employee fields that come from their employee record ({ type: value }). */
-async function employeeValues(s, fields) {
+function employeeValuesFrom(employee, fields) {
+  if (!employee) return {};
   const types = [...new Set(fields.map((f) => f.type).filter((t) => EMPLOYEE_FIELD_TYPES.includes(t)))];
-  if (!types.length) return {};
-  const e = await employeeForSigner(s);
-  return Object.fromEntries(types.map((t) => [t, employeeValue(t, e)]).filter(([, v]) => v));
+  return Object.fromEntries(types.map((t) => [t, employeeValue(t, employee)]).filter(([, v]) => v));
 }
+
+/** What {{variables}} in a field's text are filled in from, for this signer. */
+const variableContext = (s, employee, signDate) =>
+  ({ employee, signDate, signerName: s.name, documentTitle: s.doc_title });
 
 const actor = (s) => `${s.name}${s.email ? ` <${s.email}>` : ''}`;
 
@@ -103,6 +107,7 @@ signRouter.get('/:token', codeLimiter, loadSigner, async (req, res) => {
   const { recipients, waitingFor } = await signingState(s);
   const fields = (await loadFields(s.document_id)).filter((f) => f.recipient_id === s.id);
   const emp = await employeeForSigner(s);
+  const previewContext = variableContext(s, emp, new Date().toISOString().slice(0, 10));
   const employeePrints = emp ? await loadsForSigning(emp.id, fields.map((f) => f.type)) : {};
   const canSign = s.doc_status === 'SENT' && ['PENDING', 'VIEWED'].includes(s.status) && waitingFor.length === 0;
   // Details this signer saved on an earlier document from the same sender fill in automatically.
@@ -111,10 +116,18 @@ signRouter.get('/:token', codeLimiter, loadSigner, async (req, res) => {
   res.json({
     document: { title: s.doc_title, status: s.doc_status, pageCount: s.page_count, hasFinal: !!s.final_file },
     recipient: { id: s.id, name: s.name, email: s.email, status: s.status },
+    // Shown in the ceremony header, to the signer about themselves. Nothing sensitive: no CNIC,
+    // no salary — just enough for them to see they are signing as the right person.
+    employee: emp ? { employeeCode: emp.employee_code, departmentName: emp.department_name } : null,
     signers: recipients.map((r) => ({ name: r.name, status: r.status, isYou: r.id === s.id })),
-    fields: fields.map(publicField),
+    // Variables in a prefilled value are shown resolved, so the signer reads the finished sentence.
+    // The date is a preview here; the stamped value uses the date the signature is actually made.
+    fields: fields.map((f) => {
+      const p = publicField(f);
+      return p.defaultValue ? { ...p, defaultValue: resolveVariables(p.defaultValue, previewContext) } : p;
+    }),
     // Employee fields filled in from the signer's employee record; the signer can't change these.
-    employeeValues: await employeeValues(s, fields),
+    employeeValues: employeeValuesFrom(emp, fields),
     employeePrints,
     canSign,
     waitingFor,
@@ -295,10 +308,12 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
   const body = parse(submitSchema, req.body);
 
   const fields = (await loadFields(s.document_id)).filter((f) => f.recipient_id === s.id);
-  const fromEmployee = await employeeValues(s, fields);
+  const employee = await employeeForSigner(s);
+  const fromEmployee = employeeValuesFrom(employee, fields);
   const captures = [];   // scanner captures used by this submission, consumed in the transaction
   const scannerCache = new Map(); // session id → one decrypted capture reused across duplicate print fields
   const signDate = new Date().toISOString().slice(0, 10);
+  const vars = variableContext(s, employee, signDate);
   const updates = [];
   for (const f of fields) {
     const v = body.values[f.id] ?? {};
@@ -362,6 +377,9 @@ signRouter.post('/:token/submit', loadSigner, async (req, res) => {
       default: // NAME, TEXT
         // A value the sender filled in and locked is stamped as given, whatever the browser sends.
         text = f.locked && f.default_value ? f.default_value : (v.text ?? '').trim() || null;
+        // {{variables}} are filled in from the employee record as it stands right now. Only the
+        // sender can write them: a value the signer typed is stamped literally.
+        if (text && f.default_value && text === f.default_value) text = resolveVariables(text, vars);
         if (f.required && !text) throw badRequest(`Please fill in ${f.label || f.type.toLowerCase()}`);
     }
     updates.push({ f, text, image, meta });

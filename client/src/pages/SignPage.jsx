@@ -35,6 +35,7 @@ export default function SignPage() {
   const [values, setValues] = useState({});
   const [modal, setModal] = useState(null);
   const [consent, setConsent] = useState(false);
+  const [step, setStep] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [accountSigs, setAccountSigs] = useState({});
@@ -153,6 +154,29 @@ export default function SignPage() {
   };
   const required = fields.filter((f) => f.required && f.type !== 'CHECKBOX' && f.type !== 'DATE');
   const remaining = required.filter((f) => !isDone(f));
+
+  // The ceremony's steps come from the fields the sender actually placed for this signer, which
+  // is exactly what the template asked for when it was built: no liveness field, no liveness step.
+  const photoFields = fields.filter((f) => f.type === 'PROFILE_PHOTO');
+  const printFields = fields.filter((f) => isPrintField(f.type));
+  const signFields = fields.filter((f) => f.type === 'SIGNATURE' || f.type === 'INITIALS');
+  const fillFields = fields.filter((f) => !isImageField(f.type) && f.type !== 'DATE'
+    && !(f.locked && f.defaultValue) && !isEmployeeField(f.type));
+  const printLabel = printFields.some((f) => f.type === 'FINGERPRINT') && !printFields.some((f) => f.type !== 'FINGERPRINT')
+    ? 'Fingerprint' : 'Thumbprint';
+  const steps = [
+    { key: 'review', label: 'Review & Fill', fields: fillFields },
+    ...(photoFields.length ? [{ key: 'liveness', label: 'Liveness Proof', fields: photoFields }] : []),
+    ...(printFields.length ? [{ key: 'thumb', label: printLabel, fields: printFields }] : []),
+    ...(signFields.length ? [{ key: 'esign', label: 'E-Sign & Seal', fields: signFields }] : []),
+  ];
+  const biometric = photoFields.length > 0 || printFields.length > 0;
+  const stepIdx = Math.min(step, steps.length - 1);
+  const current = steps[stepIdx];
+  const isLast = stepIdx === steps.length - 1;
+  // A step is cleared when its own required fields are filled; step 1 also needs the consent box.
+  const stepDone = (st) => st.fields.every((f) => !f.required || isDone(f))
+    && (st.key !== 'review' || consent);
 
   if (!info.canSign) {
     const r = info.recipient;
@@ -280,50 +304,186 @@ export default function SignPage() {
 
   return (
     <div className="sign-page">
-      <header className="sign-head">
+      <header className="sign-head ceremony-head">
         {openedFromApp()
           ? <Link to="/app" className="btn ghost small" aria-label="Back to my documents">‹ Back</Link>
           : <div className="brand"><span className="brand-mark" />{appName}</div>}
         <div className="sign-title">
+          <p className="ceremony-eyebrow">{biometric ? 'Live biometric signing ceremony' : 'Signing'}</p>
           <b>{info.document.title}</b>
-          <span className="muted small">Signing as {info.recipient.name}</span>
+          <span className="muted small">
+            Signing as {info.recipient.name}
+            {info.employee?.employeeCode && <> ({info.employee.employeeCode})</>}
+            {info.employee?.departmentName && <> · {info.employee.departmentName}</>}
+          </span>
         </div>
         <div className="spacer" />
         <button type="button" className="btn ghost small" onClick={() => setModal({ kind: 'DECLINE' })}>Decline</button>
       </header>
 
-      <div className="sign-body">
-        {filledFromSaved > 0 && (
-          <div className="alert info sign-saved-note">
-            We filled in {filledFromSaved} field{filledFromSaved === 1 ? '' : 's'} with the details you saved last time.
-            Check them and change anything that's different before you finish.
+      {steps.length > 1 && (
+        <nav className="ceremony-steps" aria-label="Signing steps">
+          <ol>
+            {steps.map((st, i) => {
+              const done = i < stepIdx && stepDone(st);
+              return (
+                <li key={st.key} className={i === stepIdx ? 'current' : (done ? 'done' : '')}>
+                  {/* Only steps already cleared can be jumped back to; nothing can be skipped. */}
+                  <button
+                    type="button"
+                    disabled={i > stepIdx}
+                    onClick={() => setStep(i)}
+                    aria-current={i === stepIdx ? 'step' : undefined}
+                  >
+                    <span className="ceremony-num">{done ? '✓' : i + 1}</span>
+                    <span className="ceremony-label">{st.label}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </nav>
+      )}
+
+      <div className="sign-body ceremony-body">
+        <div className="ceremony-doc">
+          {filledFromSaved > 0 && stepIdx === 0 && (
+            <div className="alert info sign-saved-note">
+              We filled in {filledFromSaved} field{filledFromSaved === 1 ? '' : 's'} with the details you saved last time.
+              Check them and change anything that's different before you finish.
+            </div>
+          )}
+          <PdfViewer
+            load={load}
+            renderOverlay={(page, pageInfo) => fields.filter((f) => f.page === page).map((f) => (
+              <SignField
+                key={f.id}
+                f={f}
+                scale={pageInfo.scale}
+                value={values[f.id]}
+                fromEmployee={!!(info.employeeValues?.[f.type] || (isEmployeeField(f.type) && f.defaultValue))}
+                done={isDone(f)}
+                dim={steps.length > 1 && !current.fields.includes(f)}
+                onOpen={() => openField(f)}
+                onText={(text) => setValue(f.id, { text })}
+              />
+            ))}
+          />
+        </div>
+
+        <aside className="ceremony-panel">
+          {current.key === 'review' && (
+            <>
+              <h3>{fillFields.length ? 'Custom agreement fields' : 'Review this document'}</h3>
+              {fillFields.length ? (
+                <div className="ceremony-fields">
+                  {fillFields.map((f) => (
+                    <label key={f.id} className="field-label">
+                      {/* One span: .field-label is a flex column, so a bare text node and the
+                          asterisk would land on separate lines. */}
+                      <span>{f.label || FIELD_TYPES[f.type].label}{f.required && <span className="req"> *</span>}</span>
+                      {f.type === 'CHECKBOX' ? (
+                        <span className="check">
+                          <input type="checkbox" checked={values[f.id]?.text === 'true'} onChange={(e) => setValue(f.id, { text: String(e.target.checked) })} />
+                        </span>
+                      ) : (
+                        <input
+                          className="input"
+                          value={values[f.id]?.text || ''}
+                          maxLength={f.type === 'NAME' ? 200 : 500}
+                          placeholder={f.type === 'CNIC' ? '12345-1234567-1' : FIELD_TYPES[f.type].label}
+                          onChange={(e) => setValue(f.id, { text: e.target.value })}
+                          onFocus={() => document.querySelector(`[data-field="${f.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                        />
+                      )}
+                    </label>
+                  ))}
+                </div>
+              ) : (
+                <p className="muted small">Nothing to fill in — read the document, then confirm below.</p>
+              )}
+
+              <label className="check consent ceremony-consent">
+                <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
+                <span>
+                  I confirm the above details are accurate and agree to sign electronically
+                  {biometric && <>, including {[photoFields.length && 'a photo taken at signing', printFields.length && `a ${printLabel.toLowerCase()} capture`].filter(Boolean).join(' and ')}</>}.
+                  {info.canSaveDetails && <em className="muted"> Your signature, initials and details are saved to fill in future documents from this sender; thumbprints and fingerprints are never saved.</em>}
+                </span>
+              </label>
+            </>
+          )}
+
+          {current.key === 'liveness' && (
+            <CeremonyCapture
+              title="Liveness proof"
+              lead="A photo is taken at the end of a short guided check and saved on the signed document."
+              items={photoFields}
+              values={values}
+              label={() => 'Photo at signing'}
+              action="Start live photo check"
+              onCapture={(f) => setModal({ kind: 'PROFILE_PHOTO', field: f })}
+            />
+          )}
+
+          {current.key === 'thumb' && (
+            <CeremonyCapture
+              title={`${printLabel} capture`}
+              lead="Place the named finger on the scanner, or upload a clear scan if the sender allows it."
+              items={printFields}
+              values={values}
+              label={(f) => FIELD_TYPES[f.type].label}
+              action={`Capture ${printLabel.toLowerCase()}`}
+              onCapture={(f) => openField(f)}
+            />
+          )}
+
+          {current.key === 'esign' && (
+            <>
+              <h3>E-sign &amp; seal</h3>
+              <CeremonyCapture
+                items={signFields}
+                values={values}
+                label={(f) => FIELD_TYPES[f.type].label}
+                action="Add"
+                onCapture={(f) => openField(f)}
+              />
+              <div className="ceremony-summary">
+                <h4>Sealed with</h4>
+                <ul>
+                  {photoFields.length > 0 && <li className={photoFields.every(isDone) ? 'ok' : ''}>{photoFields.every(isDone) ? '✓' : '•'} Photo taken at signing</li>}
+                  {printFields.length > 0 && <li className={printFields.every(isDone) ? 'ok' : ''}>{printFields.every(isDone) ? '✓' : '•'} {printLabel}</li>}
+                  <li className={signFields.every(isDone) ? 'ok' : ''}>{signFields.every(isDone) ? '✓' : '•'} Electronic signature</li>
+                  <li>• Certificate of completion and a digital seal over the finished PDF</li>
+                </ul>
+              </div>
+            </>
+          )}
+
+          {error && <div className="alert error small">{error}</div>}
+
+          <div className="ceremony-actions">
+            {stepIdx > 0 && <button type="button" className="btn ghost" onClick={() => setStep(stepIdx - 1)}>‹ Back</button>}
+            <div className="spacer" />
+            {isLast ? (
+              <button type="button" className="btn primary" disabled={busy || remaining.length > 0 || !consent} onClick={finish}>
+                {busy ? 'Sealing…' : 'Finish signing'}
+              </button>
+            ) : (
+              <button type="button" className="btn primary" disabled={!stepDone(current)} onClick={() => setStep(stepIdx + 1)}>
+                Proceed to {steps[stepIdx + 1].label} →
+              </button>
+            )}
           </div>
-        )}
-        <PdfViewer
-          load={load}
-          renderOverlay={(page, pageInfo) => fields.filter((f) => f.page === page).map((f) => (
-            <SignField key={f.id} f={f} scale={pageInfo.scale} value={values[f.id]} fromEmployee={!!(info.employeeValues?.[f.type] || (isEmployeeField(f.type) && f.defaultValue))} done={isDone(f)} onOpen={() => openField(f)} onText={(text) => setValue(f.id, { text })} />
-          ))}
-        />
+          {!isLast && !stepDone(current) && (
+            <p className="muted small ceremony-why">
+              {current.key === 'review' && !consent ? 'Tick the box above to continue.' : 'Finish this step to continue.'}
+            </p>
+          )}
+        </aside>
       </div>
 
       {notice && <div className="toast" role="status">{notice}</div>}
-
-      <footer className="sign-bar">
-        <div className="sign-progress">
-          {remaining.length ? `${remaining.length} required field${remaining.length === 1 ? '' : 's'} left` : 'All required fields complete'}
-          {remaining.length > 0 && <button type="button" className="btn small" onClick={goNext}>Next field ↓</button>}
-        </div>
-        <label className="check consent">
-          <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
-          I agree to sign this document electronically and that my electronic signature, thumbprint and fingerprint are as valid as handwritten ones.
-          {info.canSaveDetails && <span className="muted"> Your signature, initials and details are saved to fill in future documents from this sender; thumbprints and fingerprints are never saved.</span>}
-        </label>
-        {error && <div className="alert error small">{error}</div>}
-        <button type="button" className="btn primary" disabled={busy || remaining.length > 0 || !consent} onClick={finish}>
-          {busy ? 'Submitting…' : 'Finish signing'}
-        </button>
-      </footer>
 
       {(modal?.kind === 'SIGNATURE' || modal?.kind === 'INITIALS') && (
         <SignaturePad
@@ -418,12 +578,50 @@ export default function SignPage() {
   );
 }
 
-function SignField({ f, scale, value, done, onOpen, onText, fromEmployee }) {
+/*
+ * One ceremony step's captures: a row per field the sender placed, each either showing what was
+ * captured or offering to capture it. Nothing here asserts a check was passed — only that an
+ * image was taken, and when.
+ */
+function CeremonyCapture({ title, lead, items, values, label, action, onCapture }) {
+  // One row per distinct field type: the same thumbprint fills every field of that type.
+  const seen = new Set();
+  const rows = items.filter((f) => (seen.has(f.type) ? false : seen.add(f.type)));
+  return (
+    <>
+      {title && <h3>{title}</h3>}
+      {lead && <p className="muted small">{lead}</p>}
+      <ul className="ceremony-captures">
+        {rows.map((f) => {
+          const v = items.filter((x) => x.type === f.type).map((x) => values[x.id]).find((x) => x?.image || x?.biometricSessionId);
+          return (
+            <li key={f.type} className={v ? 'captured' : ''}>
+              <div className="ceremony-thumb">
+                {v?.image
+                  ? <img src={v.image} alt={label(f)} />
+                  : <span aria-hidden="true">{FIELD_TYPES[f.type].icon}</span>}
+              </div>
+              <div className="ceremony-capture-text">
+                <b>{label(f)}</b>
+                <span className="muted small">{v ? (v.meta?.method === 'saved' ? 'Taken from your saved record' : 'Captured just now') : 'Not captured yet'}</span>
+              </div>
+              <button type="button" className={`btn small${v ? ' ghost' : ' primary'}`} onClick={() => onCapture(f)}>
+                {v ? 'Retake' : action}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
+function SignField({ f, scale, value, done, onOpen, onText, fromEmployee, dim = false }) {
   const style = {
     left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.width * 100}%`, height: `${f.height * 100}%`,
     '--fh': `${f.height * 100}cqh`,
   };
-  const cls = `sign-field type-${f.type.toLowerCase()} ${done ? 'done' : ''} ${f.required ? 'required' : ''}`;
+  const cls = `sign-field type-${f.type.toLowerCase()} ${done ? 'done' : ''} ${f.required ? 'required' : ''} ${dim ? 'dim' : ''}`;
   const t = FIELD_TYPES[f.type];
   // The sender's chosen size, shown at the page's current zoom.
   const textStyle = f.fontSize && scale ? { fontSize: `${f.fontSize * scale}px` } : undefined;

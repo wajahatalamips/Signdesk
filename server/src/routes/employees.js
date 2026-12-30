@@ -7,6 +7,7 @@ import { readFile } from '../services/storage.js';
 import { logActivity } from '../services/activity.js';
 import { flowhcmConfigured, syncEmployeesFromFlowhcm } from '../services/flowhcm.js';
 import { deleteStoredFiles, parseBiometricSlot, publicBiometricsSummary, summariesForEmployees } from '../services/employeeBiometrics.js';
+import { calendarDay } from '../services/fieldTypes.js';
 
 // The organisation's employee register, and the agreements sent to each employee.
 export const employeesRouter = Router();
@@ -32,6 +33,12 @@ const employeeSchema = z.object({
   departmentName: z.string().trim().max(200).optional().nullable().transform((v) => v || null),
   designationName: z.string().trim().max(200).optional().nullable().transform((v) => v || null),
   joiningDate: z.union([z.literal(''), z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Joining date must be YYYY-MM-DD')]).optional().nullable().transform((v) => v || null),
+  // Accepts what people actually type into a salary box: "185,000", "185000", " 185000 ".
+  monthlySalary: z.union([z.literal(''), z.number(), z.string()]).optional().nullable()
+    .transform((v) => (v === '' || v == null ? null : String(v).replace(/[\s,]/g, '')))
+    .refine((v) => v == null || /^\d{1,12}(\.\d{1,2})?$/.test(v), 'Monthly salary must be a number')
+    .transform((v) => (v == null ? null : Number(v))),
+  workMode: z.string().trim().max(60).optional().nullable().transform((v) => v || null),
 });
 
 export const publicEmployee = (e, documents = [], biometrics = null) => ({
@@ -44,7 +51,9 @@ export const publicEmployee = (e, documents = [], biometrics = null) => ({
   email: e.email,
   departmentName: e.department_name,
   designationName: e.designation_name,
-  joiningDate: e.joining_date ? new Date(e.joining_date).toISOString().slice(0, 10) : null,
+  joiningDate: calendarDay(e.joining_date),
+  monthlySalary: e.monthly_salary == null ? null : Number(e.monthly_salary),
+  workMode: e.work_mode,
   status: e.status === 'inactive' ? 'inactive' : 'active',
   // Locked for a while after repeated wrong access codes in the signer app.
   appLockedUntil: e.locked_until && new Date(e.locked_until) > new Date() ? e.locked_until : null,
@@ -61,7 +70,16 @@ export const publicEmployee = (e, documents = [], biometrics = null) => ({
 async function documentsFor(ids) {
   if (!ids.length) return new Map();
   const { rows } = await query(
-    `SELECT DISTINCT ON (x.employee_id, d.id) d.id, x.employee_id, d.title, d.status, d.created_at, d.completed_at
+    `SELECT DISTINCT ON (x.employee_id, d.id) d.id, x.employee_id, d.title, d.status, d.created_at, d.completed_at,
+            -- Which proofs this agreement actually carries: a field of that kind that somebody
+            -- filled in. Asking for one on the template proves nothing; only a filled field does.
+            EXISTS (SELECT 1 FROM fields f WHERE f.document_id = d.id AND f.type IN ('SIGNATURE','INITIALS')
+                      AND (f.value_file IS NOT NULL OR f.value_text IS NOT NULL)) AS has_signature,
+            EXISTS (SELECT 1 FROM fields f WHERE f.document_id = d.id
+                      AND f.type IN ('THUMBPRINT','LEFT_THUMBPRINT','RIGHT_THUMBPRINT','FINGERPRINT')
+                      AND f.value_file IS NOT NULL) AS has_print,
+            EXISTS (SELECT 1 FROM fields f WHERE f.document_id = d.id AND f.type = 'PROFILE_PHOTO'
+                      AND f.value_file IS NOT NULL) AS has_photo
        FROM documents d
        JOIN (SELECT id AS document_id, employee_id FROM documents WHERE employee_id = ANY($1::uuid[])
              UNION SELECT document_id, employee_id FROM recipients WHERE employee_id = ANY($1::uuid[])) x
@@ -72,7 +90,10 @@ async function documentsFor(ids) {
   const by = new Map();
   for (const d of rows) {
     if (!by.has(d.employee_id)) by.set(d.employee_id, []);
-    by.get(d.employee_id).push({ id: d.id, title: d.title, status: d.status, createdAt: d.created_at, completedAt: d.completed_at });
+    by.get(d.employee_id).push({
+      id: d.id, title: d.title, status: d.status, createdAt: d.created_at, completedAt: d.completed_at,
+      proofs: { signature: d.has_signature, print: d.has_print, photo: d.has_photo },
+    });
   }
   return by;
 }
@@ -118,7 +139,7 @@ employeesRouter.post('/sync-flowhcm', requirePermission('employees.manage'), asy
 /** Saved thumb/fingerprint PNG for an employee (slot: LT, RT, FP, or full kind name). */
 employeesRouter.get('/:id/biometrics/:slot/image', async (req, res) => {
   const kind = parseBiometricSlot(req.params.slot);
-  if (!kind) throw badRequest('Unknown fingerprint slot. Use LT, RT, or FP.');
+  if (!kind) throw badRequest('Unknown biometric slot. Use LT, RT, FP or PP.');
   const employeeId = parse(uuid, req.params.id);
   const { rows: [emp] } = await query('SELECT id FROM employees WHERE id = $1', [employeeId]);
   if (!emp) throw notFound('Employee not found');
@@ -146,9 +167,11 @@ employeesRouter.post('/', requirePermission('employees.manage'), async (req, res
   let row;
   try {
     ({ rows: [row] } = await query(
-      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, joining_date, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status, b.departmentName, b.designationName, b.joiningDate, req.user.id]));
+      `INSERT INTO employees (employee_code, full_name, father_name, cnic, email, status, department_name, designation_name, joining_date,
+                              monthly_salary, work_mode, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+      [b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status, b.departmentName, b.designationName, b.joiningDate,
+        b.monthlySalary ?? null, b.workMode ?? null, req.user.id]));
   } catch (e) { throw uniqueError(e); }
   await logActivity({ user: req.user, action: 'Employee added', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
   res.status(201).json({ employee: publicEmployee(row) });
@@ -161,9 +184,10 @@ employeesRouter.patch('/:id', requirePermission('employees.manage'), async (req,
   try {
     ({ rows: [row] } = await query(
       `UPDATE employees SET employee_code = $2, full_name = $3, father_name = $4, cnic = $5, email = $6, status = $7,
-              department_name = $8, designation_name = $9, joining_date = $10, updated_at = now()
+              department_name = $8, designation_name = $9, joining_date = $10,
+              monthly_salary = $11, work_mode = $12, updated_at = now()
         WHERE id = $1 RETURNING *`, [parse(uuid, req.params.id), b.employeeCode, b.fullName, b.fatherName, b.cnic, b.email, status,
-        b.departmentName, b.designationName, b.joiningDate]));
+        b.departmentName, b.designationName, b.joiningDate, b.monthlySalary ?? null, b.workMode ?? null]));
   } catch (e) { throw uniqueError(e); }
   if (!row) throw notFound('Employee not found');
   await logActivity({ user: req.user, action: 'Employee updated', req, target: { type: 'employee', id: row.id, label: `${row.employee_code} ${row.full_name}` } });
