@@ -153,11 +153,11 @@ export default function TemplateBulk() {
     ]));
     return (
       <div className="page">
-        <Link to="/templates" className="small">← Documents</Link>
+        <Link to="/templates" className="small">← Department Templates</Link>
         <div className="page-head">
           <div>
             <h1>Bulk send: {result.created} signing request{result.created === 1 ? '' : 's'} created</h1>
-            <p className="muted">Each signing request has its own links. You can also find them later under <Link to="/">Signing requests</Link>.</p>
+            <p className="muted">Each signing request has its own links. You can also find them later under <Link to="/">Signing Requests</Link>.</p>
           </div>
           <div className="row gap">
             <button type="button" className="btn" onClick={exportResults}>Download links (CSV)</button>
@@ -196,7 +196,7 @@ export default function TemplateBulk() {
 
   return (
     <div className="page">
-      <Link to="/templates" className="small">← Documents</Link>
+      <Link to="/templates" className="small">← Department Templates</Link>
       <div className="page-head">
         <div>
           <h1>Bulk send: {tpl.template.title}</h1>

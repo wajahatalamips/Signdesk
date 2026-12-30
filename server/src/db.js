@@ -4,6 +4,12 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { config } from './config.js';
 
+// A `date` column is a calendar day, not an instant. node-postgres would hand us a Date at
+// *local* midnight, and converting that to UTC moves it a day east of Greenwich — a joining
+// date of 2024-03-01 reads back as 2024-02-29, and gets stamped that way onto signed PDFs.
+// Keep the day as the database wrote it.
+pg.types.setTypeParser(1082, (v) => v);
+
 export const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 });
 
 export const query = (text, params) => pool.query(text, params);

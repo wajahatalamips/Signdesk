@@ -16,10 +16,10 @@ Requires Node.js 20 or later. PostgreSQL does not need to be installed: a local 
 ```bash
 npm run install:all
 cp server/.env.example server/.env      # optional for dev; defaults work
-npm run dev                             # starts database, API (:4000) and web app (:5173)
+npm run dev                             # starts database, API (:4000) and web app (:5434)
 ```
 
-Open http://localhost:5173 and create an account.
+Open http://localhost:5434 and create an account.
 
 Run the API tests (with the database running):
 

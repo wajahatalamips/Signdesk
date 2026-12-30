@@ -109,7 +109,7 @@ export default function TemplateUse() {
   return (
     <div className="editor wide-side">
       <aside className="editor-side">
-        <Link to="/templates" className="small">← Documents</Link>
+        <Link to="/templates" className="small">← Department Templates</Link>
         <h2 className="detail-title">Use “{tpl.template.title}”</h2>
         <p className="muted small">
           This creates a new signing request with its own copy of the PDF and fields. The document itself is not changed.

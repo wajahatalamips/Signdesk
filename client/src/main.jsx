@@ -4,6 +4,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, RequireAuth, RequireAdmin } from './auth.jsx';
 import Layout from './components/Layout.jsx';
 import { LoginPage, RegisterPage, ForgotPasswordPage, ResetPasswordPage } from './pages/AuthPages.jsx';
+import HrDashboard from './pages/HrDashboard.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import DocumentEditor from './pages/DocumentEditor.jsx';
 import DocumentDetail from './pages/DocumentDetail.jsx';
@@ -33,7 +34,8 @@ createRoot(document.getElementById('root')).render(
           <Route path="/s/:token" element={<SignPage />} />
           <Route path="/app" element={<SignerApp />} />
           <Route element={<RequireAuth><Layout /></RequireAuth>}>
-            <Route index element={<Dashboard />} />
+            <Route index element={<HrDashboard />} />
+            <Route path="/requests" element={<Dashboard />} />
             <Route path="/documents/:id/edit" element={<DocumentEditor key="document" />} />
             <Route path="/documents/:id" element={<DocumentDetail />} />
             <Route path="/contacts" element={<Contacts />} />

@@ -16,6 +16,8 @@ import { inspectPdf } from '../services/pdf.js';
 import { saveFile, readFile, deleteFile, sha256 } from '../services/storage.js';
 import { loadDocument, loadRecipients, loadFields, signingLink } from '../services/documents.js';
 import { TEXT_FIELD_TYPES, PRINT_FIELD_TYPES } from '../services/fieldTypes.js';
+import { unknownVariables, VARIABLE_NAMES } from '../services/variables.js';
+import { composeTemplatePdf, STARTER_BODY } from '../services/compose.js';
 import { pdfUpload, resolveContact, FIELD_TYPES, teamFor, shareSchema, validateShares, accessList } from './documents.js';
 
 /*
@@ -63,6 +65,14 @@ const publicTemplate = (t, viewer, extra = {}) => ({
   title: t.title,
   description: t.description,
   pageCount: t.page_count,
+  version: t.version,
+  department: t.department ?? null,
+  kind: t.kind ?? 'upload',
+  body: t.body ?? null,
+  category: t.category ?? null,
+  requireLiveness: t.require_liveness ?? false,
+  requireThumb: t.require_thumb ?? false,
+  requireSig: t.require_sig ?? true,
   signingOrder: t.signing_order,
   shared: t.shared,
   typeId: t.type_id ?? null,
@@ -85,6 +95,7 @@ async function fullTemplate(t, viewer) {
     fields: fields.map((f) => ({
       id: f.id, roleId: f.role_id, type: f.type, page: f.page,
       x: f.x, y: f.y, width: f.width, height: f.height, required: f.required, label: f.label, fontSize: f.font_size,
+      fontMin: f.font_min, align: f.align,
       defaultValue: f.default_value, locked: f.locked, capturePolicy: f.capture_policy,
     })),
   };
@@ -125,7 +136,58 @@ templatesRouter.get('/', async (req, res) => {
   });
 });
 
+/*
+ * Department names already in use, for the library's filters and the create dialog. Drawn from
+ * both sides: the departments employees are actually in, and any a template was filed under that
+ * has nobody in it yet. Anyone who can see templates can read this; it is a list of department
+ * names, not of people.
+ */
+templatesRouter.get('/departments', async (req, res) => {
+  const { rows } = await query(
+    `SELECT DISTINCT d FROM (
+       SELECT department AS d FROM templates WHERE department IS NOT NULL AND department <> ''
+       UNION
+       SELECT department_name FROM employees WHERE department_name IS NOT NULL AND department_name <> ''
+     ) x ORDER BY d`);
+  res.json({ departments: rows.map((r) => r.d) });
+});
+
+/**
+ * Create a composed template: no upload, the agreement is written here. The PDF is rendered from
+ * the body straight away so the studio has a real page to place fields on.
+ */
+async function createComposed(req, res) {
+  const body = parse(z.object({
+    title: z.string().trim().min(1).max(200),
+    department: z.string().trim().max(120).optional().nullable(),
+    category: z.string().trim().max(80).optional().nullable(),
+    body: z.string().max(20000).optional().nullable(),
+    requireLiveness: z.boolean().default(false),
+    requireThumb: z.boolean().default(true),
+    requireSig: z.boolean().default(true),
+    typeId: z.string().uuid().optional().nullable(),
+  }), req.body);
+  const text = (body.body ?? '').trim() || STARTER_BODY(body.title);
+  checkVariables(text, 'the document text');
+  const typeId = await resolveTypeId(body.typeId);
+  const { buf, pageCount } = await composeTemplatePdf(
+    { title: body.title, department: body.department, category: body.category, body: text, version: 1 }, { minPages: 1 });
+  const rel = await saveFile('templates', 'pdf', buf);
+  const { rows } = await query(
+    `INSERT INTO templates (owner_id, title, page_count, file, file_sha256, type_id, kind, body, department, category,
+                            require_liveness, require_thumb, require_sig)
+     VALUES ($1,$2,$3,$4,$5,$6,'composed',$7,$8,$9,$10,$11,$12) RETURNING *`,
+    [req.user.id, body.title, pageCount, rel, sha256(buf), typeId ?? null, text,
+      body.department || null, body.category || null, body.requireLiveness, body.requireThumb, body.requireSig],
+  ).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
+  await query(`INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,'Employee',1,'#4f46e5')`, [rows[0].id]);
+  await logActivity({ user: req.user, action: 'Template created', req, target: { type: 'template', id: rows[0].id, label: body.title } });
+  rows[0].level = 3;
+  res.status(201).json(await fullTemplate(rows[0], req.user));
+}
+
 templatesRouter.post('/', requirePermission('templates.create'), pdfUpload.single('file'), async (req, res) => {
+  if (req.body?.kind === 'composed' && !req.file) return createComposed(req, res);
   const { buf, pageCount } = await readPdfUpload(req);
   const title = String(req.body.title || req.file.originalname || 'Untitled').replace(/\.pdf$/i, '').slice(0, 200) || 'Untitled';
   const typeId = await resolveTypeId(req.body.typeId);
@@ -170,9 +232,9 @@ templatesRouter.post('/from-document/:docId', requirePermission('templates.creat
     }
     for (const f of fields) {
       await c.query(
-        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-        [rows[0].id, roleByRecipient.get(f.recipient_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked, f.capture_policy],
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, font_min, align, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        [rows[0].id, roleByRecipient.get(f.recipient_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.font_min, f.align, f.default_value, f.locked, f.capture_policy],
       );
     }
     return rows[0];
@@ -208,6 +270,12 @@ const setupSchema = z.object({
   signingOrder: z.boolean(),
   shared: z.boolean(),
   typeId: z.string().uuid().optional().nullable(),
+  department: z.string().trim().max(120).optional().nullable(),
+  category: z.string().trim().max(80).optional().nullable(),
+  body: z.string().max(20000).optional().nullable(),        // composed templates: the agreement text
+  requireLiveness: z.boolean().optional(),
+  requireThumb: z.boolean().optional(),
+  requireSig: z.boolean().optional(),
   roles: z.array(z.object({
     key: z.string().min(1).max(64), // existing role id, or a client-side temporary key
     name: z.string().trim().min(1).max(80),
@@ -221,11 +289,37 @@ const setupSchema = z.object({
     required: z.boolean().default(true),
     label: z.string().max(120).optional().nullable(),
     fontSize: z.number().min(4).max(72).optional().nullable(),   // points; null = automatic
+    fontMin: z.number().min(4).max(72).optional().nullable(),    // smallest size shrink-to-fit may use
+    align: z.enum(['left', 'center', 'right']).optional(),       // horizontal alignment in the field box
     defaultValue: z.string().max(500).optional().nullable(),     // pre-filled by the sender (NAME, TEXT)
     locked: z.boolean().optional(),                              // signer cannot change defaultValue
     capturePolicy: z.enum(['scanner']).optional().nullable(),    // thumbprint/fingerprint: live scanner only
   })).max(500),
 });
+
+/*
+ * A fingerprint of what the template actually asks of a signer: its roles, and each field's role,
+ * kind, place on the page and prefill. The version is bumped only when this changes, so renaming a
+ * template or fixing a typo in its description doesn't look like a new revision to anyone holding
+ * a document made from the old one.
+ */
+const layoutSignature = (roleNames, fields, body = null) => JSON.stringify({
+  body: body ?? null,
+  roles: [...roleNames].map((n) => n.trim().toLowerCase()).sort(),
+  fields: fields.map((f) => [
+    (f.role || '').trim().toLowerCase(), f.type, f.page,
+    ...[f.x, f.y, f.width, f.height].map((n) => Number(n).toFixed(4)),
+    !!f.required, f.label || '', f.fontSize ?? '', f.fontMin ?? '', f.align || 'left',
+    f.defaultValue || '', !!f.locked, f.capturePolicy || '',
+  ].join('\u0000')).sort(),
+});
+
+/** Reject a mistyped {{variable}} here, where the sender can fix it, not in front of a signer. */
+function checkVariables(text, where) {
+  const bad = unknownVariables(text);
+  if (!bad.length) return;
+  throw badRequest(`${bad.map((n) => `{{${n}}}`).join(', ')} in ${where} ${bad.length > 1 ? 'are not variables' : 'is not a variable'}. Available: ${VARIABLE_NAMES.map((n) => `{{${n}}}`).join(', ')}`);
+}
 
 const prefill = (f) => {
   const v = ['NAME', 'TEXT'].includes(f.type) ? (f.defaultValue ?? '').trim() || null : null;
@@ -248,6 +342,36 @@ templatesRouter.put('/:id/setup', async (req, res) => {
     if (!keys.has(f.roleKey)) throw badRequest('A field is assigned to an unknown role');
     if (f.page >= t.page_count) throw badRequest('A field is on a page that does not exist');
     if (f.x + f.width > 1.0001 || f.y + f.height > 1.0001) throw badRequest('A field extends past the page edge');
+    checkVariables(f.defaultValue, `"${f.label || f.type}"`);
+  }
+  const composed = (t.kind ?? 'upload') === 'composed';
+  const newBody = composed ? (body.body ?? t.body ?? '').trim() : null;
+  if (composed) checkVariables(newBody, 'the document text');
+
+  // Read the layout as it stands before this save replaces it, to decide whether the version moves.
+  const oldRoles = await loadRoles(t.id);
+  const oldRoleName = new Map(oldRoles.map((r) => [r.id, r.name]));
+  const before = layoutSignature(oldRoles.map((r) => r.name), (await loadTemplateFields(t.id)).map((f) => ({
+    role: oldRoleName.get(f.role_id) || '', type: f.type, page: f.page, x: f.x, y: f.y, width: f.width, height: f.height,
+    required: f.required, label: f.label, fontSize: f.font_size, fontMin: f.font_min, align: f.align,
+    defaultValue: f.default_value, locked: f.locked, capturePolicy: f.capture_policy,
+  })), composed ? (t.body ?? '') : null);
+  const nameByKey = new Map(body.roles.map((r) => [r.key, r.name]));
+  const after = layoutSignature(body.roles.map((r) => r.name),
+    body.fields.map((f) => ({ ...f, role: nameByKey.get(f.roleKey) || '' })), composed ? newBody : null);
+  const layoutChanged = before !== after;
+
+  /*
+   * A composed template's PDF is rebuilt from its text on every save. It is never allowed to come
+   * out with fewer pages than it had, because the fields on the page after the last one would
+   * quietly stop existing; a shorter body leaves a blank page instead.
+   */
+  let rendered = null;
+  if (composed) {
+    const { buf, pageCount } = await composeTemplatePdf(
+      { title: body.title, department: body.department, category: body.category, body: newBody, version: t.version + (layoutChanged ? 1 : 0) },
+      { minPages: t.page_count });
+    rendered = { rel: await saveFile('templates', 'pdf', buf), sha: sha256(buf), pageCount };
   }
 
   await tx(async (c) => {
@@ -270,17 +394,33 @@ templatesRouter.put('/:id/setup', async (req, res) => {
     }
     for (const f of body.fields) {
       await c.query(
-        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, font_min, align, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
         [t.id, idByKey.get(f.roleKey), f.type, f.page, f.x, f.y, f.width, f.height,
-          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null, ...prefill(f),
+          f.type === 'CHECKBOX' ? false : f.required, f.label ?? null, TEXT_FIELD_TYPES.includes(f.type) ? f.fontSize ?? null : null,
+          TEXT_FIELD_TYPES.includes(f.type) ? f.fontMin ?? null : null, f.align ?? 'left', ...prefill(f),
           PRINT_FIELD_TYPES.includes(f.type) ? f.capturePolicy ?? null : null]);
     }
     await c.query(
       `UPDATE templates SET title = $2, description = $3, signing_order = $4, shared = $5,
-              type_id = CASE WHEN $6 THEN $7::uuid ELSE type_id END, updated_at = now() WHERE id = $1`,
-      [t.id, body.title, body.description || null, body.signingOrder, body.shared, typeId !== undefined, typeId ?? null]);
-  });
+              type_id = CASE WHEN $6 THEN $7::uuid ELSE type_id END,
+              department = $8, version = version + CASE WHEN $9 THEN 1 ELSE 0 END,
+              category = $10,
+              require_liveness = COALESCE($11, require_liveness),
+              require_thumb = COALESCE($12, require_thumb),
+              require_sig = COALESCE($13, require_sig),
+              body = CASE WHEN $14 THEN $15 ELSE body END,
+              file = COALESCE($16, file), file_sha256 = COALESCE($17, file_sha256), page_count = COALESCE($18, page_count),
+              updated_at = now()
+       WHERE id = $1`,
+      [t.id, body.title, body.description || null, body.signingOrder, body.shared, typeId !== undefined, typeId ?? null,
+        body.department || null, layoutChanged, body.category || null,
+        body.requireLiveness ?? null, body.requireThumb ?? null, body.requireSig ?? null,
+        composed, newBody,
+        rendered?.rel ?? null, rendered?.sha ?? null, rendered?.pageCount ?? null]);
+  }).catch(async (e) => { if (rendered) await deleteFile(rendered.rel).catch(() => {}); throw e; });
+  // The old render is only unreachable once the new one is committed.
+  if (rendered) await deleteFile(t.file).catch(() => {});
   if (body.shared !== t.shared) {
     await logActivity({
       user: req.user, action: body.shared ? 'Template shared with all users' : 'Template sharing turned off', req,
@@ -292,15 +432,61 @@ templatesRouter.put('/:id/setup', async (req, res) => {
   res.json(await fullTemplate(updated, req.user));
 });
 
+/*
+ * A preview of a composed template's page, rendered with somebody's details filled in, for the
+ * studio's Live Preview. It is never stored and never signed: the bytes are built, sent and
+ * forgotten. The text comes from the editor rather than the database, so the preview follows what
+ * is being typed instead of lagging a save behind.
+ *
+ * The values are display values the editor already holds — a real employee's, or one of the fit
+ * profiles. They go through the same resolver as a real signing, so this cannot read differently
+ * from what will be stamped.
+ */
+templatesRouter.post('/:id/preview', async (req, res) => {
+  const t = await accessTemplate(req, { level: 2, perm: 'templates.create' });
+  if ((t.kind ?? 'upload') !== 'composed') throw badRequest('Only a template whose text is written here can be previewed');
+  const b = parse(z.object({
+    title: z.string().trim().max(200).optional(),
+    body: z.string().max(20000).optional(),
+    department: z.string().trim().max(120).optional().nullable(),
+    category: z.string().trim().max(80).optional().nullable(),
+    values: z.record(z.string().max(40), z.string().max(300).nullable()).default({}),
+  }), req.body);
+  const text = b.body ?? t.body ?? '';
+  checkVariables(text, 'the document text');
+  const { buf } = await composeTemplatePdf(
+    {
+      title: b.title || t.title,
+      department: b.department === undefined ? t.department : b.department,
+      category: b.category === undefined ? t.category : b.category,
+      body: text,
+      version: t.version,
+    },
+    {
+      minPages: t.page_count,
+      context: {
+        values: Object.fromEntries(Object.entries(b.values).filter(([, v]) => v != null)),
+        signDate: new Date().toISOString().slice(0, 10),
+        documentTitle: b.title || t.title,
+      },
+    });
+  res.set('Content-Type', 'application/pdf');
+  res.set('Cache-Control', 'private, no-store');
+  res.send(buf);
+});
+
 /** Copy a template (yours or a shared one) into a new template that you own. */
 templatesRouter.post('/:id/duplicate', async (req, res) => {
   const src = await accessTemplate(req, { perm: 'templates.create' });
   const rel = await saveFile('templates', 'pdf', await readFile(src.file));
   const t = await tx(async (c) => {
     const { rows } = await c.query(
-      `INSERT INTO templates (owner_id, title, description, page_count, file, file_sha256, signing_order, type_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [req.user.id, `Copy of ${src.title}`.slice(0, 200), src.description, src.page_count, rel, src.file_sha256, src.signing_order, src.type_id ?? null]);
+      `INSERT INTO templates (owner_id, title, description, page_count, file, file_sha256, signing_order, type_id, department,
+                              kind, body, category, require_liveness, require_thumb, require_sig)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+      [req.user.id, `Copy of ${src.title}`.slice(0, 200), src.description, src.page_count, rel, src.file_sha256, src.signing_order,
+        src.type_id ?? null, src.department ?? null, src.kind ?? 'upload', src.body ?? null, src.category ?? null,
+        src.require_liveness ?? false, src.require_thumb ?? false, src.require_sig ?? true]);
     const roleMap = new Map();
     for (const r of await loadRoles(src.id, c)) {
       const n = await c.query('INSERT INTO template_roles (template_id, name, sort_order, color) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -309,9 +495,9 @@ templatesRouter.post('/:id/duplicate', async (req, res) => {
     }
     for (const f of await loadTemplateFields(src.id, c)) {
       await c.query(
-        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-        [rows[0].id, roleMap.get(f.role_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.default_value, f.locked, f.capture_policy]);
+        `INSERT INTO template_fields (template_id, role_id, type, page, x, y, width, height, required, label, font_size, font_min, align, default_value, locked, capture_policy)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        [rows[0].id, roleMap.get(f.role_id), f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.font_min, f.align, f.default_value, f.locked, f.capture_policy]);
     }
     return rows[0];
   }).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
@@ -359,15 +545,15 @@ function matchSigners(roles, signers, where = '') {
  * Create one independent document from a template inside transaction `c`.
  * The PDF bytes are written to a new file first (`rel`), so the template file is never shared.
  */
-async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title, send, rel, fieldValues = {} }) {
+async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title, send, rel, pageCount, sha, fieldValues = {} }) {
   const { rows } = await c.query(
-    `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256, signing_order, template_id, template_title, team_id, type_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-    [user.id, title, t.page_count, rel, t.file_sha256, t.signing_order, t.id, t.title, teamFor(user, null), t.type_id ?? null]);
+    `INSERT INTO documents (owner_id, title, page_count, original_file, original_sha256, signing_order, template_id, template_title, team_id, type_id, template_version)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+    [user.id, title, pageCount ?? t.page_count, rel, sha ?? t.file_sha256, t.signing_order, t.id, t.title, teamFor(user, null), t.type_id ?? null, t.version ?? null]);
   const doc = rows[0];
   await logEvent({
     documentId: doc.id, actor: actor(user), action: 'Document created from template', req,
-    details: { template: t.title, templateId: t.id, pages: t.page_count, sha256: t.file_sha256 },
+    details: { template: t.title, templateId: t.id, version: t.version ?? null, pages: doc.page_count, sha256: doc.original_sha256 },
   }, c);
 
   const recipientByRole = new Map();
@@ -389,9 +575,9 @@ async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title
     const defaultValue = manual ?? f.default_value;
     const locked = manual ? true : f.locked;
     await c.query(
-      `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, default_value, locked, capture_policy)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-      [doc.id, recipientByRole.get(f.role_id).id, f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, defaultValue, locked, f.capture_policy]);
+      `INSERT INTO fields (document_id, recipient_id, type, page, x, y, width, height, required, label, font_size, font_min, align, default_value, locked, capture_policy)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+      [doc.id, recipientByRole.get(f.role_id).id, f.type, f.page, f.x, f.y, f.width, f.height, f.required, f.label, f.font_size, f.font_min, f.align, defaultValue, locked, f.capture_policy]);
   }
   if (send) {
     await c.query(`UPDATE documents SET status = 'SENT', sent_at = now(), updated_at = now() WHERE id = $1`, [doc.id]);
@@ -405,12 +591,45 @@ async function createFromTemplate(c, { t, roles, fields, user, req, pairs, title
     id: doc.id,
     title,
     status: send ? 'SENT' : 'DRAFT',
+    templateVersion: doc.template_version ?? null,
     signers: pairs.map(({ role, signer }) => ({
       role: role.name, name: signer.name, email: signer.email || null,
       signerAppOnly: recipientByRole.get(role.id).signer_app_only,
       link: signingLink(recipientByRole.get(role.id).token),
     })),
   };
+}
+
+/**
+ * The PDF a new document starts from, saved as its own file so the template's is never shared.
+ *
+ * An uploaded template hands over a copy of its bytes. A composed one is rendered again from its
+ * text with this document's signer filled in, so the page says "Zahra Noor" where the template
+ * says {{employee_name}}. The re-render is never shorter than the template, so every field stays
+ * on a page that exists, and the layout the fields were placed against still lines up.
+ */
+async function startingPdf(t, pairs) {
+  if ((t.kind ?? 'upload') !== 'composed') {
+    return { rel: await saveFile('documents', 'pdf', await readFile(t.file)), pageCount: t.page_count, sha: t.file_sha256 };
+  }
+  const withEmployee = pairs.find((p) => p.signer.employeeId);
+  const employee = withEmployee
+    ? (await query('SELECT * FROM employees WHERE id = $1', [withEmployee.signer.employeeId])).rows[0] ?? null
+    : null;
+  const { buf, pageCount } = await composeTemplatePdf(
+    { title: t.title, department: t.department, category: t.category, body: t.body, version: t.version },
+    {
+      minPages: t.page_count,
+      context: {
+        employee,
+        signDate: new Date().toISOString().slice(0, 10),
+        signerName: pairs[0]?.signer?.name ?? null,
+        documentTitle: t.title,
+      },
+    });
+  // The re-render is a different file from the template's, so it gets its own hash. The
+  // certificate has to name the bytes this signer was actually shown.
+  return { rel: await saveFile('documents', 'pdf', buf), pageCount, sha: sha256(buf) };
 }
 
 /** Before sending, every role needs at least one field (a signer with nothing to do can't finish). */
@@ -432,9 +651,9 @@ templatesRouter.post('/:id/use', async (req, res) => {
   const pairs = matchSigners(roles, body.signers);
   if (body.send) checkSendable(roles, fields);
 
-  const rel = await saveFile('documents', 'pdf', await readFile(t.file));
+  const { rel, pageCount, sha } = await startingPdf(t, pairs);
   const result = await tx((c) => createFromTemplate(c, {
-    t, roles, fields, user: req.user, req, pairs, send: body.send, rel, title: body.title || t.title, fieldValues: body.fieldValues || {},
+    t, roles, fields, user: req.user, req, pairs, send: body.send, rel, pageCount, sha, title: body.title || t.title, fieldValues: body.fieldValues || {},
   })).catch(async (e) => { await deleteFile(rel).catch(() => {}); throw e; });
   await logActivity({
     user: req.user, action: 'Document created from template', req,
@@ -463,13 +682,12 @@ templatesRouter.post('/:id/bulk', async (req, res) => {
     title: row.title || `${t.title} – ${row.signers.map((s) => s.name).join(', ')}`.slice(0, 200),
   }));
 
-  const pdf = await readFile(t.file);
   const results = [];
   for (const p of plans) {
-    const rel = await saveFile('documents', 'pdf', pdf);
+    const { rel, pageCount, sha } = await startingPdf(t, p.pairs);
     try {
       const doc = await tx((c) => createFromTemplate(c, {
-        t, roles, fields, user: req.user, req, pairs: p.pairs, send: true, rel, title: p.title,
+        t, roles, fields, user: req.user, req, pairs: p.pairs, send: true, rel, pageCount, sha, title: p.title,
       }));
       results.push({ row: p.row, ok: true, document: doc });
     } catch (e) {

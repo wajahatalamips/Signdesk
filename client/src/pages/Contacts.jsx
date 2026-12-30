@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, downloadFile } from '../api.js';
 import Modal from '../components/Modal.jsx';
+import { useNavCount } from '../components/Layout.jsx';
 import { parseCsv, rowsToContacts, SAMPLE_CSV } from '../lib/csv.js';
 
 export default function Contacts() {
   const [contacts, setContacts] = useState(null);
+  useNavCount('contacts', contacts ? contacts.length : undefined);
   const [q, setQ] = useState('');
   const [error, setError] = useState('');
   const [modal, setModal] = useState(null);
@@ -52,11 +54,7 @@ export default function Contacts() {
 
   return (
     <div className="page">
-      <div className="page-head">
-        <div>
-          <h1>Contacts</h1>
-          <p className="muted">People you send documents to. Pick them as signers instead of typing their details each time.</p>
-        </div>
+      <div className="page-head actions-only">
         <div className="row gap wrap">
           <button type="button" className="btn" onClick={() => fileRef.current?.click()}>Import CSV</button>
           <button type="button" className="btn" onClick={() => downloadFile('/contacts/export.csv', undefined, 'contacts.csv')} disabled={!contacts?.length}>Export</button>

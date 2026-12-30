@@ -36,6 +36,8 @@ export const publicField = (f) => ({
   required: f.required,
   label: f.label,
   fontSize: f.font_size,
+  fontMin: f.font_min,
+  align: f.align,
   defaultValue: f.default_value,
   locked: f.locked,
   capturePolicy: f.capture_policy,
@@ -60,6 +62,7 @@ export const publicDocument = (d) => ({
   completedAt: d.completed_at,
   templateId: d.template_id ?? null,
   templateTitle: d.template_title ?? null,
+  templateVersion: d.template_version ?? null,
   typeId: d.type_id ?? null,
 });
 

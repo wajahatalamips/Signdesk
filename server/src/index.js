@@ -10,6 +10,7 @@ import { errorHandler, notFound } from './http.js';
 import { ensureStorage } from './services/storage.js';
 import { getSigningCert } from './services/certificate.js';
 import { authRouter } from './routes/auth.js';
+import { dashboardRouter } from './routes/dashboard.js';
 import { documentsRouter } from './routes/documents.js';
 import { signRouter } from './routes/sign.js';
 import { meRouter } from './routes/me.js';
@@ -85,6 +86,7 @@ export function createApp() {
   }));
   app.use('/api/auth', authRouter);
   app.use('/api/documents', documentsRouter);
+  app.use('/api/dashboard', dashboardRouter);
   app.use('/api/sign', signRouter);
   app.use('/api/me', meRouter);
   app.use('/api/admin', adminRouter);
@@ -109,7 +111,7 @@ export function createApp() {
 
 async function main() {
   // Signing links, reset emails and pairing codes use APP_URL: without it they point at localhost.
-  if (!process.env.APP_URL) console.warn(`[config] APP_URL is not set: signing links will use ${config.appUrl}. Set it to the address people use, e.g. http://192.168.1.10:5173 or https://sign.company.local`);
+  if (!process.env.APP_URL) console.warn(`[config] APP_URL is not set: signing links will use ${config.appUrl}. Set it to the address people use, e.g. http://192.168.1.10:5434 or https://sign.company.local`);
   await ensureStorage();
   await migrate();
   await ensureSuperAdmin();

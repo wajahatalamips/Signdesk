@@ -17,8 +17,11 @@ export const BIOMETRIC_TABLE_SLOTS = [
   { code: 'FP', kind: 'FINGERPRINT', label: 'Fingerprint' },
 ];
 
+/** The employee's photo. Not one of the table's print slots, but stored and served the same way. */
+export const PROFILE_PHOTO_SLOT = { code: 'PP', kind: 'PROFILE_PHOTO', label: 'Profile photo' };
+
 const SLOT_ALIASES = Object.fromEntries(
-  BIOMETRIC_TABLE_SLOTS.flatMap(({ code, kind }) => [[code, kind], [kind, kind]]),
+  [...BIOMETRIC_TABLE_SLOTS, PROFILE_PHOTO_SLOT].flatMap(({ code, kind }) => [[code, kind], [kind, kind]]),
 );
 
 /** URL segment → DB kind, or null. */

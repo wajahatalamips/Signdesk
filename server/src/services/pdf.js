@@ -71,9 +71,19 @@ async function drawField(pdfDoc, page, font, field) {
   const text = winAnsiSafe(field.value_text);
   if (!text) return;
   // A chosen font size is kept unless the text would run past the field's right edge.
+  // font_min is the legibility floor: text that still does not fit at that size overflows
+  // the box rather than shrinking away to nothing.
+  const floor = Math.max(4, field.font_min || 4);
   let size = field.font_size || Math.min(14, r.h * 0.7);
-  while (size > 4 && font.widthOfTextAtSize(text, size) > r.w - 2) size -= 0.5;
-  const p = offset(r, 1, (r.h - size * 0.7) / 2);
+  if (size < floor) size = floor;
+  const inner = r.w - 2;
+  while (size > floor && font.widthOfTextAtSize(text, size) > inner) size -= 0.5;
+  // Align within the field. Overflowing text always starts at the left edge, so that the
+  // beginning stays readable instead of running off the left of the box.
+  const textW = font.widthOfTextAtSize(text, size);
+  const slack = Math.max(0, inner - textW);
+  const dx = field.align === 'center' ? 1 + slack / 2 : field.align === 'right' ? 1 + slack : 1;
+  const p = offset(r, dx, (r.h - size * 0.7) / 2);
   page.drawText(text, { x: p.x, y: p.y, size, font, color: rgb(0, 0, 0.2), rotate: degrees(r.rotate) });
 }
 

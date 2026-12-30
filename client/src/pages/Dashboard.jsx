@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api.js';
 import { useAuth } from '../auth.jsx';
-import { StatusBadge } from '../components/Layout.jsx';
+import { StatusBadge, PageMeta, useNavCount } from '../components/Layout.jsx';
 import { STATUS_LABEL } from '../fields.js';
 import { TypeFilter, TypeBadge, matchesType } from '../components/DocumentTypes.jsx';
 import NewDocumentDialog from '../components/NewDocumentDialog.jsx';
@@ -90,16 +90,17 @@ export default function Dashboard() {
   });
 
   const counts = scoped.reduce((a, d) => ({ ...a, [d.status]: (a[d.status] || 0) + 1 }), {});
+  useNavCount('pending', docs ? docs.filter((d) => d.status === 'SENT').length : undefined);
 
   return (
     <div className="page">
-      <div className="page-head">
-        <div>
-          <h1>Signing requests</h1>
-          <p className="muted">{canCreate ? 'Upload a PDF, place the fields, then share the signing links.' : can('documents.create_from_template') ? 'Start a signing request from one of your documents.' : 'Signing requests shared with you and your teams.'}</p>
-        </div>
+      <PageMeta title="Signing Requests" subtitle={canCreate
+        ? 'Upload a PDF, place the fields, then share the signing links.'
+        : can('documents.create_from_template') ? 'Start a signing request from one of your documents.'
+          : 'Signing requests shared with you and your teams.'} />
+      <div className="page-head actions-only">
         <div className="row gap wrap">
-          {!canCreate && can('documents.create_from_template') && <Link className="btn primary" to="/templates">+ From a document</Link>}
+          {!canCreate && can('documents.create_from_template') && <Link className="btn primary" to="/templates">+ From a template</Link>}
           {canCreate && (
             <>
               <button type="button" className="btn" onClick={() => selfRef.current?.click()} disabled={uploading} title="Upload a PDF and sign it yourself">✍ Sign yourself</button>
